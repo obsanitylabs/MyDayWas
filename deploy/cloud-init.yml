@@ -1,0 +1,124 @@
+#cloud-config
+# OBS-794: instance bootstrap (cloud-init) for the Vultr deployment model.
+# PLACEHOLDERS ONLY — no secrets here; secret values land at provision time
+# via the root-owned EnvironmentFile written from the Paperclip secret store.
+# Provisioning is GATED on the OBS-237 external written sign-off
+# (docs/PRODUCTION-DEPLOYMENT.md §6). No vendor account/instance/volume is
+# created by this file — it is the reference config applied at provisioning
+# (OBS-468) once the gates clear.
+#
+# OBS-1646 F3 (CISO release gate): host hardening is provisioned HERE, not
+# assumed from the platform (Vultr gives none of what Fly's platform IAM did):
+#   - SSH key-only, root login prohibited-password, no password auth at all —
+#     ops access is key-only SSH as the named `relayerops` sudo user (Vultr has
+#     no audited SSM-equivalent; docs/PRODUCTION-IAM.md §2 is updated to say
+#     exactly this).
+#   - Host firewall (ufw) default-deny inbound, allowing only 22/tcp from the
+#     ops CIDR placeholder, 80/tcp and 443/tcp; the Vultr firewall GROUP must
+#     mirror the same rules (defense in depth; group applied at provisioning).
+#   - unattended-upgrades for security patches; reboots are a documented manual
+#     policy (deploy/README.md → Patching & reboot policy), never automatic.
+#
+# The deploy key itself is attached at provision time via the Vultr
+# `--ssh-keys`/SSH-key ids (PLACEHOLDER — never a key VALUE here), and the
+# Vultr default root-password path is disabled by ssh_pwauth: false below.
+
+# OBS-1646 F3: password authentication is disabled platform-side too, so the
+# Vultr "rebuild/reset with password" path cannot reintroduce password SSH.
+ssh_pwauth: false
+
+users:
+  # OBS-1646 F3: named non-root sudo ops user. Key-only (no password is set,
+  # password auth is off); the entry below is a PLACEHOLDER public key — the
+  # real ops key material is attached from the Paperclip secret store at
+  # provision time and never committed here.
+  - name: relayerops
+    gecos: MyDayWas relayer ops (OBS-1646 F3)
+    groups: [sudo, docker]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      # PLACEHOLDER — replaced from the Paperclip secret store at provision.
+      - ssh-ed25519 PLACEHOLDER-OPS-KEY-REPLACED-AT-PROVISION-TIME relayerops
+
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - unattended-upgrades
+  - ufw
+
+write_files:
+  - path: /etc/mydaywas-relayer/README
+    permissions: "0644"
+    content: |
+      Secrets directory. The runbook writes /etc/mydaywas-relayer/env
+      (root:root, mode 0600) from the Paperclip secret store at provision
+      time. compose reads it via env_file. Never commit values.
+      OBS-1646 F5: this directory is OUTSIDE the backup scope — only the
+      /data Block Storage volume is snapshotted (deploy/README.md → Backups).
+  - path: /etc/systemd/system/mydaywas-relayer.service.d/10-env.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      EnvironmentFile=/etc/mydaywas-relayer/env
+  # OBS-1646 F3: SSH key-only hardening (drop-in; keeps the main
+  # sshd_config editable by package updates).
+  - path: /etc/ssh/sshd_config.d/60-relayer-hardening.conf
+    permissions: "0644"
+    content: |
+      # OBS-1646 F3 (CISO release gate): key-only SSH, no root password path.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
+      X11Forwarding no
+      AllowUsers relayerops
+  # OBS-1646 F3: unattended security upgrades; reboots stay manual per the
+  # runbook policy (deploy/README.md → Patching & reboot policy).
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+  - path: /etc/apt/apt.conf.d/51-relayer-unattended
+    permissions: "0644"
+    content: |
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+      // OBS-1646 F3: reboots are a manual, recorded maintenance action —
+      // never automatic (relayer restarts are an operational event).
+      Unattended-Upgrade::Automatic-Reboot "false";
+
+runcmd:
+  # OBS-1646 F3: host firewall — default-deny inbound; only ops SSH (from the
+  # ops source, PLACEHOLDER CIDR), HTTP-01 ACME (80) and TLS (443). The Vultr
+  # firewall group applied at provisioning must mirror this exact rule set.
+  - |
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow from 203.0.113.0/24 to any port 22 proto tcp comment 'ops SSH (PLACEHOLDER source - set at provisioning)'
+    ufw allow 80/tcp comment 'ACME HTTP-01'
+    ufw allow 443/tcp comment 'TLS edge'
+    ufw --force enable
+  # OBS-1646 F3: apply the SSH drop-in.
+  - systemctl restart ssh 2>/dev/null || systemctl restart sshd
+  # F3/OBS-234: format + mount the Vultr Block Storage volume as the
+  # persistent local volume at /data (single-writer SQLite WAL).
+  # PLACEHOLDER device — confirm the attached device at provision time.
+  - |
+    blkid /dev/vdb || mkfs.ext4 /dev/vdb
+  - |
+    mkdir -p /data
+    grep -q '/dev/vdb' /etc/fstab || \
+      echo '/dev/vdb /data ext4 defaults,nofail 0 2' >> /etc/fstab
+    mount -a
+  # Relayer data dir owned by the container runtime identity. OBS-1646 F7:
+  # uid/gid 999 is pinned by construction — deploy/docker-compose.yml sets
+  # `user: "999:999"` on the relayer service, so the image's `useradd
+  # --system` assignment cannot drift from this. Verified at provisioning
+  # (deploy/README.md → Verify: `stat -c '%u:%g' /data` == `docker compose
+  # exec relayer id -u`).
+  - |
+    install -d -o 999 -g 999 -m 0750 /data
+  - systemctl daemon-reload
+  - systemctl enable --now docker

@@ -1,532 +1,294 @@
 /**
- * Deployment-config guards for the relayer.
+ * OBS-794 deploy-config guards (supersedes the OBS-676/OBS-701 Fly.io guards):
+ * the deploy reference set must stay coherent with the decided Vultr
+ * deployment model (board direction 2026-11-05, OBS-598) — no stale Fly.io
+ * references, the Vultr reference configs exist with the required shape, the
+ * runbook carries the Vultr provisioning steps, and the quoted cost line
+ * stays inside the board-approved $25.00/mo cap.
  *
- * OBS-628 regression guard (browser CORS path): OBS-549 implemented the
- * relayer's exact-origin CORS contract and OBS-603 pointed the diary's
- * transport at `<origin>/v1/signals`, but the reference platform config the
- * deploy runbook points at never set `RELAYER_ALLOWED_ORIGINS`. The server
- * defaults to CLOSED when the key is unset/empty, so the beta would have
- * shipped with every browser preflight answered without
- * `access-control-allow-origin` — the diary's only network call blocked, with
- * both code layers green. These assertions fail on that unpatched config and
- * pass only when the deploy config sets the app origin of record.
+ * OBS-1646 (CISO release gate, OBS-1640 verdict F1–F9): the guard additionally
+ * pins the CISO-required controls in the reference set — the client-IP
+ * spoofing fix (F1), the Vultr KMS credential model of record (F2), host
+ * hardening in cloud-init (F3), the build-source rule (F4), the backup/snapshot
+ * scope + residual (F5), the pinned Caddy digest + HSTS + no access logging
+ * (F6), /data ownership alignment (F7), and the pre-traffic gates incl. the
+ * OBS-237 verifyReconciliation round-trip smoke (F8/OBS-237).
  *
- * OBS-676 regression guard (image build): the reference platform config must
- * actually build the relayer image under Fly's documented semantics. The
- * config is `relayer/fly.toml` (next to `relayer/Dockerfile`), and the
- * documented command is `fly deploy relayer` run from the repo root:
- * `relayer` is flyctl's working directory, so it resolves `relayer/fly.toml`,
- * `relayer/Dockerfile` (via `[build] dockerfile = "Dockerfile"`) and uses
- * `relayer/` as the Docker build context — the relayer's own manifest
- * (`typecheck`/`test`), `tsconfig.json`, `vitest.config.mts`, `src/`, `test/`.
- * That is the same tree CI builds with `context: relayer`. A config without a
- * resolvable Dockerfile, or a command whose context is the repo root (the
- * landing tree), builds the wrong image or none at all.
- *
- * The file assertions are skipped when the deploy docs are not reachable: the
- * production image build uses `context: relayer`, so neither `deploy/` nor
- * `docs/` is in the image build context. The guard is enforced by the repo CI
- * job, where those trees are present (and where the app-level CORS contract is
- * additionally covered by `test/cors.test.ts`).
- *
- * OBS-701 regression guard (provisioning steps): the reference config
- * `relayer/fly.toml` declares a named `[[mounts]]` volume, and the origin of
- * record is the custom hostname `relayer.mydaywas.com` behind a TLS LB, but
- * the deploy runbook's sequence had no volume-creation, custom-domain/
- * certificate, or DNS-record step — omissions that surface only at
- * provisioning time, after the Fly.io account exists and after the OBS-237
- * sign-off. The record must be created in the **Netlify DNS** zone
- * `mydaywas.com` (not the registrar) with the managed `netlify-obsanity-token`
- * secret. The assertions below read the volume name and region out of the
- * config (never hard-coded), fail on a runbook missing the three steps, and
- * keep `docs/PRODUCTION-DEPLOYMENT.md` and
- * `docs/PRODUCTION-DOMAIN-DECISION.md` consistent with the runbook.
+ * Docs-only edits that drop or rename a reference config fail here — change
+ * the configs, docs, and this guard together, as one change.
  */
 import { describe, expect, it } from "vitest";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dirname, relative, resolve } from "node:path";
-import { LocalDevCustody } from "../src/keycustody.ts";
-import { createSignalServer } from "../src/server.ts";
 
-const APP_ORIGIN = "https://app.mydaywas.com";
-const DENIED_ORIGIN = "https://not-allowed.example.com";
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const deployDir = join(repoRoot, "deploy");
+const read = (rel: string): string => readFileSync(join(repoRoot, rel), "utf8");
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, "../..");
-const relayerDir = resolve(repoRoot, "relayer");
+// OBS-1646 F4: the frozen pair of record (CISO verdict F4 + gate 3). If any
+// code lands on origin/main past FROZEN_MAIN_TIP, the re-entry rule applies —
+// bump this pair only after re-verification is recorded in deploy/README.md.
+const FROZEN_RELAYER_TIP = "b4504c4";
+const FROZEN_MAIN_TIP = "39c1e54";
 
-const FLY_TOML = resolve(relayerDir, "fly.toml"); // the config of record
-const LEGACY_FLY_TOML = resolve(repoRoot, "deploy/fly.toml"); // must be gone (OBS-676)
-const DOCKERFILE = resolve(relayerDir, "Dockerfile");
-const RELAYER_MANIFEST = resolve(relayerDir, "package.json");
-const ROOT_MANIFEST = resolve(repoRoot, "package.json");
-const ENV_TEMPLATE = resolve(repoRoot, "relayer/.env.production.example");
-const DEPLOY_DOC = resolve(repoRoot, "docs/PRODUCTION-DEPLOYMENT.md");
-const DEPLOY_README = resolve(repoRoot, "deploy/README.md");
-const DEPLOY_MODEL_DOC = resolve(repoRoot, "docs/PRODUCTION-DEPLOY-MODEL.md");
-const DOMAIN_DECISION_DOC = resolve(
-  repoRoot,
-  "docs/PRODUCTION-DOMAIN-DECISION.md",
-);
-const CI_WORKFLOW = resolve(repoRoot, ".github/workflows/ci.yml");
-
-// The relayer origin of record (docs/PRODUCTION-DOMAIN-DECISION.md): the
-// custom hostname behind the TLS LB, and the zone that serves it. The zone is
-// a Netlify DNS zone — NOT the registrar — so the record-creation step must
-// say where the record goes and with which managed secret name.
-const RELAYER_HOSTNAME = "relayer.mydaywas.com";
-const APP_ZONE = "mydaywas.com";
-const NETLIFY_DNS_ZONE_ID_PREFIX = "6ad5a320";
-const NETLIFY_TOKEN_SECRET_NAME = "netlify-obsanity-token";
-
-// The documented `fly deploy` working-directory argument; it is also the
-// effective Docker build context.
-const WORKING_DIR = "relayer";
-const CONTEXT_DIR = resolve(repoRoot, WORKING_DIR);
-
-// Sentinel: the deploy docs exist only in a full repo checkout (the image
-// build copies neither deploy/ nor docs/). Keying the skip on this — rather
-// than on the config file itself — keeps the guard SKIPPED inside the image
-// while still RUNNING (and failing) against a tree that has the docs but a
-// missing or wrong config, which is exactly the regression this catches.
-const DEPLOY_DOCS_PRESENT = existsSync(DEPLOY_DOC);
-const describeIfDeploy = DEPLOY_DOCS_PRESENT ? describe : describe.skip;
-
-/** Extract the string entries of a named `[table]` from fly.toml. */
-function readStringTable(toml: string, table: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  let inTable = false;
-  for (const rawLine of toml.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.startsWith("[")) {
-      inTable = line === table;
-      continue;
-    }
-    if (!inTable || line === "" || line.startsWith("#")) continue;
-    const match = line.match(
-      /^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/,
-    );
-    if (!match) continue;
-    const key = match[1];
-    const value = match[2] ?? match[3];
-    if (key !== undefined && value !== undefined) out[key] = value;
-  }
-  return out;
-}
-
-function readEnvBlock(toml: string): Record<string, string> {
-  return readStringTable(toml, "[env]");
-}
-
-/**
- * Entries of every `[[mounts]]` array-of-tables in fly.toml. A machine cannot
- * mount a volume that does not exist, so whatever is declared here must be
- * created by the runbook before the first deploy (OBS-701).
- */
-interface FlyMount {
-  source: string;
-  destination: string;
-}
-
-function readMounts(toml: string): FlyMount[] {
-  const mounts: FlyMount[] = [];
-  let current: Partial<FlyMount> | null = null;
-  for (const rawLine of toml.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "[[mounts]]") {
-      current = {};
-      mounts.push(current as FlyMount);
-      continue;
-    }
-    if (line.startsWith("[")) {
-      current = null;
-      continue;
-    }
-    if (current === null) continue;
-    const match = line.match(
-      /^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/,
-    );
-    if (!match) continue;
-    if (match[1] === "source") current.source = match[2] ?? match[3] ?? "";
-    if (match[1] === "destination")
-      current.destination = match[2] ?? match[3] ?? "";
-  }
-  return mounts.filter(
-    (m): m is FlyMount => m.source !== "" && m.destination !== "",
-  );
-}
-
-/** Top-level (no `[table]`) string scalars from fly.toml, e.g. primary_region. */
-function readTopLevelScalars(toml: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const rawLine of toml.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.startsWith("[")) break; // scalars only appear before any table
-    const match = line.match(
-      /^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/,
-    );
-    if (!match) continue;
-    const key = match[1];
-    if (key === undefined) continue;
-    out[key] = match[2] ?? match[3] ?? "";
-  }
-  return out;
-}
-
-/** Every `fly deploy <argument>` command string in a document. */
-function findDeployCommands(text: string): string[] {
-  return [...text.matchAll(/fly\s+deploy\s+[^\s`#][^\n`#]*/g)].map((m) =>
-    m[0].trim(),
-  );
-}
-
-/** Source paths of every `COPY` in a Dockerfile (flags like --from ignored). */
-function dockerfileCopySources(dockerfile: string): string[] {
-  const sources: string[] = [];
-  for (const rawLine of dockerfile.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!/^COPY\s/i.test(line)) continue;
-    const parts = line
-      .slice(4)
-      .trim()
-      .split(/\s+/)
-      .filter((part) => part !== "" && !part.startsWith("--"));
-    if (parts.length < 2) continue; // need at least one source + dest
-    sources.push(...parts.slice(0, -1));
-  }
-  return sources;
-}
-
-/** Recursively find `fly.toml` files, ignoring vendored/build-output trees. */
-function findFlyTomls(root: string): string[] {
-  const skip = new Set([
-    "node_modules",
-    ".git",
-    "dist",
-    "out",
-    "cache",
-    ".paperclip",
-  ]);
-  const found: string[] = [];
-  const walk = (dir: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (!skip.has(entry.name)) walk(resolve(dir, entry.name));
-      } else if (entry.isFile() && entry.name === "fly.toml") {
-        found.push(resolve(dir, entry.name));
-      }
-    }
-  };
-  walk(root);
-  return found;
-}
-
-interface PackageManifest {
-  scripts?: Record<string, string>;
-}
-
-function deployedAllowList(): string {
-  return readEnvBlock(readFileSync(FLY_TOML, "utf8")).RELAYER_ALLOWED_ORIGINS ?? "";
-}
-
-/** An allow-list entry must be a canonical https origin, not a wildcard/scheme. */
-function assertExactOrigin(entry: string): void {
-  expect(entry).not.toBe("*");
-  expect(entry).not.toBe("null");
-  expect(entry.startsWith("https://")).toBe(true);
-  const url = new URL(entry);
-  expect(url.origin).toBe(entry);
-  expect(url.pathname).toBe("/");
-  expect(url.search).toBe("");
-  expect(url.hash).toBe("");
-}
-
-async function withServer<T>(
-  allowed: string | undefined,
-  fn: (port: number) => Promise<T>,
-): Promise<T> {
-  const prev = process.env.RELAYER_ALLOWED_ORIGINS;
-  if (allowed === undefined) delete process.env.RELAYER_ALLOWED_ORIGINS;
-  else process.env.RELAYER_ALLOWED_ORIGINS = allowed;
-  const custody = new LocalDevCustody();
-  const { server } = createSignalServer(custody, {
-    kThreshold: 1,
-    delayMs: 0,
-    requireTls: true,
+describe("OBS-794: Fly.io reference is fully retired", () => {
+  it("deploy/fly.toml no longer exists (replaced by docker-compose.yml)", () => {
+    expect(existsSync(join(deployDir, "fly.toml"))).toBe(false);
   });
-  try {
-    await new Promise<void>((resolve) => server.listen(0, resolve));
-    const address = server.address();
-    const port = typeof address === "object" && address !== null ? address.port : 0;
-    return await fn(port);
-  } finally {
-    server.close();
-    server.closeAllConnections?.();
-    if (prev === undefined) delete process.env.RELAYER_ALLOWED_ORIGINS;
-    else process.env.RELAYER_ALLOWED_ORIGINS = prev;
-  }
-}
 
-function preflight(port: number, path: string, origin: string) {
-  return fetch(`http://127.0.0.1:${port}${path}`, {
-    method: "OPTIONS",
-    headers: {
-      origin,
-      "access-control-request-method": "POST",
-      "access-control-request-headers": "content-type",
-      "x-forwarded-proto": "https",
-    },
+  it("no active Fly.io commands or artifacts remain in the reference set", () => {
+    const files = [
+      "deploy/README.md",
+      "docs/PRODUCTION-DEPLOYMENT.md",
+      "docs/PRODUCTION-DEPLOY-MODEL.md",
+      "docs/PRODUCTION-DOMAIN-DECISION.md",
+      "docs/PRODUCTION-IAM.md",
+      "relayer/.env.production.example",
+      // NOTE (OBS-1646 F1): relayer/src/server.ts is deliberately NOT in this
+      // list. The in-code OBS-760 default (clientIpHeader ?? "fly-client-ip")
+      // is part of the audited surface frozen at the F4 pair; the Vultr deploy
+      // config disables that path (RELAYER_CLIENT_IP_HEADER="" + Caddy strips),
+      // which the F1 assertions below pin. Guarding the deploy set here, not
+      // the frozen code default.
+    ];
+    // Active lines only: comments (#) and explicit historical/supersession
+    // notes (OBS-598 board-direction record) are allowed to name Fly.io.
+    // OBS-1646 F1: `fly-client-ip` is intentionally NOT a stale token — on the
+    // Vultr set the name is a legitimate strip target (Caddy `header_up
+    // -Fly-Client-IP`) and a disabled code default (RELAYER_CLIENT_IP_HEADER="");
+    // its spoof-safety is pinned by the F1 assertions below + the hardening
+    // regression test, not by name avoidance.
+    const active = (txt: string) =>
+      txt
+        .split("\n")
+        .filter((l) => !l.trim().startsWith("#"))
+        .filter((l) => !/supersed|retired|replaces|OBS-598|board direction/i.test(l))
+        .join("\n");
+    const stale = files.filter((f) =>
+      /fly\.toml|fly (launch|deploy|secrets|volumes|certs) |flyctl|\*\.fly\.dev/i.test(
+        active(read(f)),
+      ),
+    );
+    expect(stale).toEqual([]);
   });
-}
+});
 
-describeIfDeploy(
-  "OBS-628: the reference config (relayer/fly.toml) enables the browser CORS path",
-  () => {
-    it("sets RELAYER_ALLOWED_ORIGINS in [env] to the app origin of record", () => {
-      expect(
-        readEnvBlock(readFileSync(FLY_TOML, "utf8")).RELAYER_ALLOWED_ORIGINS,
-      ).toBe(APP_ORIGIN);
-    });
+describe("OBS-794: Vultr reference configs exist with the decided shape", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const caddy = read("deploy/Caddyfile");
+  const cloudInit = read("deploy/cloud-init.yml");
 
-    it("keeps the value a literal exact-origin list (no wildcard/scheme/path/dup)", () => {
-      const raw = deployedAllowList();
-      expect(raw.length).toBeGreaterThan(0);
-      expect(raw).not.toContain("${");
-      expect(raw).not.toContain("<");
-      expect(raw).not.toContain("changeme");
-      const parts = raw.split(",");
-      expect(parts.every((p) => p.trim().length > 0)).toBe(true);
-      const entries = parts.map((p) => p.trim());
-      expect(new Set(entries).size).toBe(entries.length);
-      for (const entry of entries) assertExactOrigin(entry);
-    });
+  it("single relayer service (single-writer topology, CISO OBS-234)", () => {
+    expect(compose).toMatch(/^\s{2}relayer:\n/m);
+    // No replicas/scaling anywhere in the compose reference.
+    expect(compose).not.toMatch(/^\s*replicas:/m);
+  });
 
-    it("does not drift from the production env template", () => {
-      const template = readFileSync(ENV_TEMPLATE, "utf8");
-      const match = template.match(/^RELAYER_ALLOWED_ORIGINS=(.*)$/m);
-      expect(match).not.toBeNull();
-      expect(match?.[1]?.trim()).toBe(deployedAllowList());
-    });
+  it("persistent volume mounted at /data (F3 single-writer WAL)", () => {
+    expect(compose).toMatch(/- \/data:\/data/);
+    expect(compose).toMatch(/RELAYER_DB_PATH: "\/data\/mydaywas-relayer\.db"/);
+  });
 
-    it("is documented in the production deployment record", () => {
-      const doc = readFileSync(DEPLOY_DOC, "utf8");
-      expect(doc).toContain("RELAYER_ALLOWED_ORIGINS");
-      expect(doc).toContain(APP_ORIGIN);
-    });
+  it("secrets reach the container only via the root-owned EnvironmentFile", () => {
+    expect(compose).toMatch(/env_file:\s*\n\s+- \/etc\/mydaywas-relayer\/env/);
+    expect(compose).not.toMatch(/RELAYER_ALERT_WEBHOOK\s*[:=]\s*\S/);
+    expect(compose).not.toMatch(/RELAYER_EOA_SECRET_KEY\s*[:=]\s*\S/);
+  });
 
-    it("answers the deployed origin's preflight and blocks a disallowed origin at runtime", async () => {
-      const allowList = deployedAllowList();
-      expect(allowList).not.toBe("");
-      await withServer(allowList, async (port) => {
-        const allowed = await preflight(port, "/v1/signals", APP_ORIGIN);
-        expect(allowed.status).toBe(204);
-        expect(await allowed.text()).toBe("");
-        expect(allowed.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN);
-        expect(allowed.headers.get("vary")).toBe("Origin");
-        expect(allowed.headers.get("access-control-allow-methods")).toContain("POST");
-        expect(allowed.headers.get("access-control-max-age")).toBe("600");
+  it("TLS edge is on-host Caddy honoring x-forwarded-proto (decision 3)", () => {
+    expect(caddy).toMatch(/reverse_proxy relayer:8081/);
+    expect(compose).toMatch(/RELAYER_REQUIRE_TLS: "1"/);
+    expect(compose).toMatch(/caddy:2/);
+    // No Load Balancer service in the reference (rejected for the
+    // single-writer beta; Caddy on-host is the TLS edge).
+    expect(compose).not.toMatch(/^\s{2}[a-z-]*load.?balancer/m);
+  });
 
-        const denied = await preflight(port, "/v1/signals", DENIED_ORIGIN);
-        expect(denied.status).toBe(204);
-        expect(denied.headers.get("access-control-allow-origin")).toBeNull();
-      });
-    });
+  it("cloud-init mounts the Block Storage volume at /data (decision 2)", () => {
+    expect(cloudInit).toMatch(/#cloud-config/);
+    expect(cloudInit).toMatch(/\/data/);
+    expect(cloudInit).toMatch(/mkfs\.ext4/);
+    expect(cloudInit).toMatch(/EnvironmentFile=\/etc\/mydaywas-relayer\/env/);
+  });
+});
 
-    it("is CLOSED when the key is dropped (the regression this guard exists to catch)", async () => {
-      await withServer(undefined, async (port) => {
-        const res = await preflight(port, "/v1/signals", APP_ORIGIN);
-        expect(res.status).toBe(204);
-        expect(res.headers.get("access-control-allow-origin")).toBeNull();
-      });
-    });
-  },
-);
+describe("OBS-794: runbook + cost line stay coherent", () => {
+  it("deploy/README.md carries the Vultr provisioning/deploy runbook", () => {
+    const runbook = read("deploy/README.md");
+    expect(runbook).toMatch(/vultr-cli instance create/);
+    expect(runbook).toMatch(/vultr-cli block-storage create/);
+    expect(runbook).toMatch(/docker compose --file deploy\/docker-compose\.yml build relayer/);
+    expect(runbook).toMatch(/OBS-237/);
+  });
 
-describeIfDeploy(
-  "OBS-676: the reference config builds the relayer image (context relayer/)",
-  () => {
-    it("keeps exactly one reference platform config, next to the Dockerfile", () => {
-      expect(existsSync(FLY_TOML)).toBe(true);
-      expect(existsSync(LEGACY_FLY_TOML)).toBe(false);
-      expect(existsSync(DOCKERFILE)).toBe(true);
-      expect(findFlyTomls(repoRoot)).toEqual([FLY_TOML]);
-    });
+  it("quoted Vultr hosting line stays inside the board-approved cap", () => {
+    const model = read("docs/PRODUCTION-DEPLOY-MODEL.md");
+    const plan = /\*\*\$([\d.]+)\/mo planned\*\*/.exec(model);
+    expect(plan).not.toBeNull();
+    const planned = Number(plan![1]);
+    const cap = /\$25\.00\/mo cap/.exec(model);
+    expect(cap).not.toBeNull();
+    expect(planned).toBeGreaterThan(0);
+    // Cap (board-approved ceiling, approvals 063d6679 + a04b7903): $25.00/mo.
+    expect(planned).toBeLessThanOrEqual(25.0);
+    expect(model).toMatch(/Vultr/);
+    expect(model).toMatch(/\$7\.00\/mo/);
+  });
+});
 
-    it("the documented deploy command uses working dir `relayer` (the build context)", () => {
-      const commands = [
-        ...findDeployCommands(readFileSync(DEPLOY_README, "utf8")),
-        ...findDeployCommands(readFileSync(DEPLOY_DOC, "utf8")),
-      ];
-      expect(commands.length).toBeGreaterThan(0);
-      for (const command of commands) {
-        expect(command).toBe(`fly deploy ${WORKING_DIR}`);
-      }
-      // The config of record sits inside that working directory.
-      expect(dirname(FLY_TOML)).toBe(CONTEXT_DIR);
-    });
+describe("OBS-1646 F1: client-IP spoofing is closed at the deploy layer", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const caddy = read("deploy/Caddyfile");
+  const envExample = read("relayer/.env.production.example");
 
-    it("resolves [build] dockerfile to relayer/Dockerfile inside the context", () => {
-      const build = readStringTable(readFileSync(FLY_TOML, "utf8"), "[build]");
-      expect(build.dockerfile).toBe("Dockerfile");
-      const resolvedDockerfile = resolve(dirname(FLY_TOML), build.dockerfile ?? "");
-      expect(resolvedDockerfile).toBe(DOCKERFILE);
-      expect(existsSync(resolvedDockerfile)).toBe(true);
-      // ...and it is inside the build context (not the repo root landing tree).
-      expect(relative(CONTEXT_DIR, resolvedDockerfile).startsWith("..")).toBe(false);
-    });
+  it("compose disables the platform client-IP header (empty string, not unset)", () => {
+    // Empty string (not absent) so it overrides the in-code OBS-760 default
+    // ("fly-client-ip") and clientIp() falls back to the trusted XFF last hop.
+    expect(compose).toMatch(/RELAYER_CLIENT_IP_HEADER: ""/);
+    // …and the compose reference never re-points the header at a real name.
+    expect(compose).not.toMatch(/RELAYER_CLIENT_IP_HEADER:\s*"[^"]+"/);
+  });
 
-    it("the context carries the relayer manifest, not the landing manifest", () => {
-      const relayerManifest = JSON.parse(
-        readFileSync(RELAYER_MANIFEST, "utf8"),
-      ) as PackageManifest;
-      const rootManifest = JSON.parse(
-        readFileSync(ROOT_MANIFEST, "utf8"),
-      ) as PackageManifest;
-      // The in-build gate (`npm run typecheck && npm test`) is satisfiable only
-      // by the relayer manifest; the landing manifest has neither script.
-      expect(typeof relayerManifest.scripts?.typecheck).toBe("string");
-      expect(typeof relayerManifest.scripts?.test).toBe("string");
-      expect(rootManifest.scripts?.typecheck).toBeUndefined();
-      expect(rootManifest.scripts?.test).toBeUndefined();
-      expect(RELAYER_MANIFEST).not.toBe(ROOT_MANIFEST);
-      expect(resolve(dirname(RELAYER_MANIFEST))).toBe(CONTEXT_DIR);
-    });
+  it("the env template documents the Vultr default (empty) and its fallback", () => {
+    const block = envExample.match(
+      /# ---- Trusted client-IP header[\s\S]*?RELAYER_CLIENT_IP_HEADER=/,
+    );
+    expect(block).not.toBeNull();
+    expect(block![0]).toMatch(/Vultr/i);
+    expect(block![0]).toMatch(/x-forwarded-for/i);
+  });
 
-    it("the context contains every COPY target the Dockerfile needs", () => {
-      const sources = dockerfileCopySources(readFileSync(DOCKERFILE, "utf8"));
-      expect(sources.length).toBeGreaterThan(0);
-      for (const source of sources) {
-        expect(existsSync(resolve(CONTEXT_DIR, source))).toBe(true);
-      }
-      for (const required of [
-        "tsconfig.json",
-        "vitest.config.mts",
-        "src",
-        "test",
-        "package-lock.json",
-      ]) {
-        expect(existsSync(resolve(CONTEXT_DIR, required))).toBe(true);
-      }
-    });
+  it("Caddy deletes the Fly header and pins the forwarded trio to edge-observed values", () => {
+    expect(caddy).toMatch(/^\s*header_up -Fly-Client-IP$/m);
+    expect(caddy).toMatch(/^\s*header_up X-Forwarded-For "\{http\.request\.remote\.host\}"$/m);
+    expect(caddy).toMatch(/^\s*header_up X-Forwarded-Proto "\{http\.request\.scheme\}"$/m);
+    // The strip is documented as the pairing of the compose env (belt) and
+    // this file (braces) with the behavioral regression in hardening.test.ts.
+    expect(caddy).toMatch(/OBS-1646 F1/);
+  });
+});
 
-    it("builds the same image CI builds (in-build gate, CMD, HEALTHCHECK, context)", () => {
-      const dockerfile = readFileSync(DOCKERFILE, "utf8");
-      expect(dockerfile).toContain("RUN npm run typecheck && npm test");
-      expect(dockerfile).toMatch(
-        /CMD \["node", "--no-warnings", "src\/server\.ts"\]/,
-      );
-      expect(dockerfile).toContain("HEALTHCHECK");
-      expect(existsSync(resolve(CONTEXT_DIR, "src/server.ts"))).toBe(true);
-      const ci = readFileSync(CI_WORKFLOW, "utf8");
-      expect(ci).toMatch(/context:\s*relayer\b/);
-    });
+describe("OBS-1646 F2: Vultr→KMS credential model is decided in the IAM policy", () => {
+  const iam = read("docs/PRODUCTION-IAM.md");
 
-    it("leaves no runbook pointing at a second, divergent config or command", () => {
-      for (const doc of [DEPLOY_README, DEPLOY_DOC, DEPLOY_MODEL_DOC]) {
-        expect(readFileSync(doc, "utf8")).not.toContain("deploy/fly.toml");
-      }
-      expect(readFileSync(DEPLOY_README, "utf8")).toContain("relayer/fly.toml");
-      expect(readFileSync(DEPLOY_DOC, "utf8")).toContain("relayer/fly.toml");
-      expect(readFileSync(FLY_TOML, "utf8")).toContain("fly deploy relayer");
-    });
-  },
-);
+  it("records the dedicated Vultr-only IAM principal decision (§3a)", () => {
+    expect(iam).toMatch(/## 3a\. Vultr → AWS KMS credential model \(OBS-1646 F2/);
+    expect(iam).toMatch(/mydaywas-relayer-vultr/);
+    expect(iam).toMatch(/aws:SourceIp/);
+    expect(iam).toMatch(/90-day/);
+    // Scoped to the two key ARNs' operations only — never admin/decrypt.
+    expect(iam).toMatch(/GenerateMac/);
+    expect(iam).toMatch(/VerifyMac/);
+    expect(iam).toMatch(/no `decrypt`\/`encrypt`|No `decrypt`\/`encrypt`/);
+  });
 
-describeIfDeploy(
-  "OBS-701: the runbook provisions the volume, the custom domain/TLS and the DNS record the config declares",
-  () => {
-    // The config of record, read — never hard-coded — so a renamed volume or
-    // region drifts the guard together with the config.
-    const toml = readFileSync(FLY_TOML, "utf8");
-    const mounts = readMounts(toml);
-    const scalars = readTopLevelScalars(toml);
-    const runbook = readFileSync(DEPLOY_README, "utf8");
+  it("no longer claims workload-identity federation as the live secret source", () => {
+    const iam = read("docs/PRODUCTION-IAM.md");
+    // The §3 table row (the live policy of record) must point at the §3a
+    // decision, not at federation.
+    expect(iam).toMatch(
+      /\|\s*KMS provider credentials\s*\|\s*\*\*Dedicated Vultr-only AWS IAM principal\*\*/,
+    );
+    // The supersession is recorded explicitly, and federation survives only as
+    // named-and-rejected context.
+    expect(iam).toMatch(/superseded by this section/);
+    expect(iam).toMatch(/\*\*Rejected alternatives/);
+  });
 
-    it("declares exactly one mounted volume, and the DB lives inside it", () => {
-      expect(mounts.length).toBe(1);
-      const mount = mounts[0];
-      expect(mount).not.toBeUndefined();
-      if (mount === undefined) return;
-      expect(mount.source.length).toBeGreaterThan(0);
-      expect(mount.destination).toBe("/data");
-      const env = readEnvBlock(toml);
-      expect(env.RELAYER_DB_PATH?.startsWith(mount.destination)).toBe(true);
-    });
+  it("runbook + env template point the adapter at the §3a credential path", () => {
+    expect(read("deploy/README.md")).toMatch(/PRODUCTION-IAM\.md` §3a/);
+    expect(read("deploy/README.md")).toMatch(/F2 Vultr-only IAM principal/);
+  });
+});
 
-    it("has a volume-creation step for that volume, in its region, before the first deploy", () => {
-      const mount = mounts[0];
-      expect(mount).not.toBeUndefined();
-      if (mount === undefined) return;
-      expect(scalars.app).toBeDefined();
-      expect(scalars.primary_region).toBeDefined();
-      // `fly volumes create <name> --app/--region` per Fly's flyctl reference.
-      expect(runbook).toContain("fly volumes create");
-      expect(runbook).toContain(mount.source);
-      expect(runbook).toContain(scalars.primary_region ?? "");
-      // The volume must exist BEFORE the machine mounts it: the creation step
-      // precedes the deploy step in the runbook's ordered sequence.
-      const volumeAt = runbook.indexOf("fly volumes create");
-      const deployAt = runbook.indexOf(`fly deploy ${WORKING_DIR}`);
-      expect(volumeAt).toBeGreaterThan(-1);
-      expect(deployAt).toBeGreaterThan(-1);
-      expect(volumeAt).toBeLessThan(deployAt);
-    });
+describe("OBS-1646 F3: host hardening is provisioned in cloud-init", () => {
+  const cloudInit = read("deploy/cloud-init.yml");
+  const runbook = read("deploy/README.md");
 
-    it("has a custom-domain + certificate step for the relayer origin of record", () => {
-      // `fly certs add <hostname>` attaches the custom domain and provisions
-      // its Let's Encrypt certificate; `fly launch` creates only the
-      // *.fly.dev hostname and `force_https = true` does not create one.
-      expect(runbook).toContain("fly certs add");
-      expect(runbook).toContain(RELAYER_HOSTNAME);
-    });
+  it("SSH is key-only with no root password path and a named ops user", () => {
+    expect(cloudInit).toMatch(/ssh_pwauth: false/);
+    expect(cloudInit).toMatch(/PasswordAuthentication no/);
+    expect(cloudInit).toMatch(/KbdInteractiveAuthentication no/);
+    expect(cloudInit).toMatch(/PermitRootLogin prohibit-password/);
+    expect(cloudInit).toMatch(/name: relayerops/);
+    expect(cloudInit).toMatch(/lock_passwd: true/);
+    // Ops key material is a placeholder, never a real key value.
+    expect(cloudInit).toMatch(/PLACEHOLDER-OPS-KEY/);
+    expect(cloudInit).not.toMatch(/ssh-(ed25519|rsa) [A-Za-z0-9+/]{40,}(?!-)/);
+  });
 
-    it("has a DNS-record step in the Netlify DNS zone (not the registrar), with resolution + healthz verification", () => {
-      expect(runbook).toContain("CNAME");
-      expect(runbook).toContain("Netlify DNS");
-      expect(runbook).toContain(APP_ZONE);
-      expect(runbook).toContain(NETLIFY_DNS_ZONE_ID_PREFIX);
-      expect(runbook).toContain(NETLIFY_TOKEN_SECRET_NAME);
-      // The step must verify the record resolves and the origin serves 200.
-      expect(runbook).toContain(`${RELAYER_HOSTNAME}/healthz`);
-    });
+  it("host firewall is default-deny inbound allowing only ops-22/80/443", () => {
+    expect(cloudInit).toMatch(/ufw default deny incoming/);
+    expect(cloudInit).toMatch(/ufw allow from .* port 22 proto tcp/);
+    expect(cloudInit).toMatch(/ufw allow 80\/tcp/);
+    expect(cloudInit).toMatch(/ufw allow 443\/tcp/);
+    expect(cloudInit).toMatch(/ufw --force enable/);
+    // The Vultr firewall group must mirror the host rules (runbook commands).
+    expect(runbook).toMatch(/vultr-cli firewall (group|rule) create/);
+    expect(runbook).toMatch(/--port 22 --subnet/);
+  });
 
-    it("keeps the production deployment record consistent with the runbook (the same three steps)", () => {
-      const doc = readFileSync(DEPLOY_DOC, "utf8");
-      const mount = mounts[0];
-      expect(mount).not.toBeUndefined();
-      expect(doc).toContain("fly volumes create");
-      if (mount !== undefined) expect(doc).toContain(mount.source);
-      expect(doc).toContain("fly certs add");
-      expect(doc).toContain(RELAYER_HOSTNAME);
-      expect(doc).toContain("Netlify DNS");
-      expect(doc).toContain(NETLIFY_TOKEN_SECRET_NAME);
-    });
+  it("security patching is automated; reboots stay a manual, documented policy", () => {
+    expect(cloudInit).toMatch(/unattended-upgrades/);
+    expect(cloudInit).toMatch(/APT::Periodic::Unattended-Upgrade "1"/);
+    expect(cloudInit).toMatch(/Automatic-Reboot "false"/);
+    expect(runbook).toMatch(/Patching & reboot policy \(OBS-1646 F3\)/);
+    expect(runbook).toMatch(/Reboots are manual/);
+  });
+});
 
-    it("the domain-decision record's cross-reference resolves to steps that exist in the runbook", () => {
-      const doc = readFileSync(DOMAIN_DECISION_DOC, "utf8");
-      // The recorded promise: creation of the relayer record is an explicit
-      // runbook step. The reference must name `deploy/README.md` and its
-      // steps by their `Step <n> — <name>` titles, and every title must
-      // resolve against the runbook's deploy sequence.
-      const paragraph = doc
-        .split(/\n{2,}/)
-        .find((p) => p.includes("Creation of the record"));
-      expect(paragraph).toBeDefined();
-      const refs = [...(paragraph ?? "").matchAll(
-        /Step (\d+) \(([A-Za-z+ -]+)\)/g,
-      )];
-      expect(refs.length).toBeGreaterThanOrEqual(3);
-      expect(paragraph).toContain("deploy/README.md");
-      for (const [, step, name] of refs) {
-        expect(runbook).toContain(`# Step ${step} — ${name}`);
-      }
-    });
-  },
-);
+describe("OBS-1646 F4: the build-source rule of record is pinned", () => {
+  const runbook = read("deploy/README.md");
+
+  it("records the frozen pair and forbids building relayer/src from the reference branch", () => {
+    expect(runbook).toContain(FROZEN_RELAYER_TIP);
+    expect(runbook).toContain(FROZEN_MAIN_TIP);
+    expect(runbook).toMatch(/never its `relayer\/` tree/);
+    expect(runbook).toMatch(/re-enters the review pipeline/);
+  });
+
+  it("the scaffold of record comes from the Vultr reference tip", () => {
+    // Wrap-tolerant (the runbook prose may break the line between the branch
+    // name and the pinned tip).
+    expect(runbook).toMatch(/origin\/obs-794-vultr-reference` tip\s+`9bbe876`/);
+  });
+});
+
+describe("OBS-1646 F5/F6/F7: backup scope, edge pinning, /data ownership", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const caddy = read("deploy/Caddyfile");
+  const cloudInit = read("deploy/cloud-init.yml");
+  const runbook = read("deploy/README.md");
+
+  it("F5: backups are volume-only, encrypted, /etc excluded, residual recorded", () => {
+    expect(runbook).toMatch(/Backups, snapshots, and secrets-on-host \(OBS-1646 F5\)/);
+    expect(runbook).toMatch(/Block Storage volume only/);
+    expect(runbook).toMatch(/snapshots are encrypted|snapshot encryption/i);
+    expect(runbook).toMatch(/Exclude `\/etc\/mydaywas-relayer`/);
+    expect(runbook).toMatch(/Accepted residual \(recorded\)/);
+  });
+
+  it("F6: the Caddy image is pinned by digest and HSTS is set at the edge", () => {
+    expect(compose).toMatch(/image: caddy:2@sha256:[0-9a-f]{64}/);
+    expect(caddy).toMatch(/Strict-Transport-Security/);
+    // Access logging stays off: no log directive may appear in the site block.
+    expect(caddy).not.toMatch(/^\s*log\b/m);
+    expect(caddy).toMatch(/Access logging stays OFF/);
+  });
+
+  it("F7: the runtime uid/gid and /data ownership are aligned by construction", () => {
+    expect(compose).toMatch(/user: "999:999"/);
+    expect(cloudInit).toMatch(/install -d -o 999 -g 999 -m 0750 \/data/);
+    expect(runbook).toMatch(/stat -c '%u:%g' \/data/);
+    expect(runbook).toMatch(/exec relayer id -u/);
+  });
+
+  it("F8/OBS-237: pre-traffic gates incl. the real-custody round-trip smoke", () => {
+    expect(runbook).toMatch(/## Pre-traffic gates \(OBS-1646 F8 \+ OBS-237 condition\)/);
+    expect(runbook).toMatch(/Reconciliation monitor live/);
+    expect(runbook).toMatch(/verifyReconciliation round-trip smoke|sign\/verify round trip/);
+    expect(runbook).toMatch(/verifyReconciliation\(payload \+ "x", sig\)/);
+    expect(runbook).toMatch(/A production publish may not run until this PASS/);
+  });
+});

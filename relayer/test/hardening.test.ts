@@ -198,3 +198,91 @@ describe("OBS-760 M2: Alerts is a bounded ring buffer", () => {
     expect(alerts.list().map((a) => a.detail)).toEqual(["a", "b"]);
   });
 });
+
+// OBS-1646 F1 (CISO release gate, OBS-1640 verdict): the Vultr deploy runs the
+// relayer with RELAYER_CLIENT_IP_HEADER="" (deploy/docker-compose.yml) and the
+// Caddy edge strips a client-supplied Fly-Client-IP (deploy/Caddyfile). The
+// regression: with that exact production configuration, a forged
+// Fly-Client-IP must NOT change the shaping bucket — requests keep sharing the
+// bucket keyed on the trusted x-forwarded-for last hop, so a client cannot
+// mint fresh rate-budget by rotating a forged header.
+describe("OBS-1646 F1: a forged Fly-Client-IP does not change the shaping bucket", () => {
+  const forgedValues = ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"];
+  const fake = (headers: Record<string, string>, remoteAddress?: string): IncomingMessage =>
+    ({ headers, socket: { remoteAddress } } as unknown as IncomingMessage);
+
+  function signalsRequest(
+    port: number,
+    headers: Record<string, string>,
+    body: unknown = {},
+  ): Promise<Response> {
+    return fetch(`http://127.0.0.1:${port}/v1/signals`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it("unit: clientIp(…, \"\") ignores the forged platform header entirely", () => {
+    // Forged header value and trusted XFF last hop deliberately differ, so the
+    // assertion can only pass by ignoring the header.
+    const req = fake({
+      "fly-client-ip": "198.51.100.9",
+      "x-forwarded-for": "203.0.113.7, 198.51.100.55",
+    });
+    // Empty string (the Vultr profile) is falsy → the header is never consulted.
+    expect(clientIp(req, "")).toBe("198.51.100.55");
+  });
+
+  it("end-to-end: rotating a forged Fly-Client-IP buys no fresh budget (same bucket 429s)", async () => {
+    // Boot exactly as the Vultr profile configures the process: the platform
+    // header disabled (empty string), a small per-minute budget.
+    const { server, port } = await boot(undefined, { ratePerMin: 2, clientIpHeader: "" });
+    try {
+      // Real client 203.0.113.7 behind the edge; every request forges a
+      // DIFFERENT Fly-Client-IP (what Caddy strips in production — mirrored
+      // here by the relayer never consulting it, clientIpHeader: "").
+      const first = await signalsRequest(port, {
+        "fly-client-ip": forgedValues[0]!,
+        "x-forwarded-for": "203.0.113.7",
+      });
+      expect(first.status).toBe(400); // shaped, then malformed body rejected
+      const second = await signalsRequest(port, {
+        "fly-client-ip": forgedValues[1]!,
+        "x-forwarded-for": "203.0.113.7",
+      });
+      expect(second.status).toBe(400); // second token of the same bucket
+      // Bucket exhausted (perMin: 2) — forged header rotation MUST NOT mint a
+      // fresh bucket:
+      const third = await signalsRequest(port, {
+        "fly-client-ip": forgedValues[2]!,
+        "x-forwarded-for": "203.0.113.7",
+      });
+      const fourth = await signalsRequest(port, {
+        "fly-client-ip": forgedValues[3]!,
+        "x-forwarded-for": "203.0.113.7",
+      });
+      expect(third.status).toBe(429);
+      expect(fourth.status).toBe(429);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("a genuinely different client (different trusted XFF last hop) still has its own bucket", async () => {
+    const { server, port } = await boot(undefined, { ratePerMin: 2, clientIpHeader: "" });
+    try {
+      // Exhaust 203.0.113.7's bucket…
+      for (let i = 0; i < 2; i++) {
+        await signalsRequest(port, { "x-forwarded-for": "203.0.113.7" });
+      }
+      const exhausted = await signalsRequest(port, { "x-forwarded-for": "203.0.113.7" });
+      expect(exhausted.status).toBe(429);
+      // …while another client (different last hop) is unaffected.
+      const other = await signalsRequest(port, { "x-forwarded-for": "203.0.113.8" });
+      expect(other.status).toBe(400); // shaped + malformed, NOT 429
+    } finally {
+      server.close();
+    }
+  });
+});

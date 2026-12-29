@@ -21,15 +21,18 @@ Chosen over serverless (option 1) and managed automation (option 3):
   sessions and the day-over-day custody-usage/Sybil baselines
   (`CustodyUsageMonitor`, `SybilEarlyWarning`) in ways per-request cold starts
   would not.
-- **Fixed cost** ($3.86/mo quoted for the relayer host, inside the
-  board-approved lean envelope — $9.44/mo planned, $25.00/mo cap; approvals
+- **Fixed cost** ($7.00/mo re-quoted OBS-794 for the Vultr relayer host, inside
+  the board-approved lean envelope — $13.21/mo planned, $25.00/mo cap; approvals
   `063d6679` + `a04b7903`, OBS-357 `lean-envelope` rev 1) with margin; managed relayer
   (Gelato/Chainlink) forfeits control of the submitter + signed reconciliation
   artifact path that OBS-237 is auditing.
 
-Target shape: 1 small container instance (Fly.io / ECS Fargate / Railway class)
-with a persistent volume, behind a TLS-terminating LB honoring
-`x-forwarded-proto` (`RELAYER_REQUIRE_TLS=1` enforced in-process).
+Target shape (OBS-794, board direction 2026-11-05 / OBS-598 — **Vultr**, superseding
+Fly.io): 1 Vultr Cloud Compute container instance (1 vCPU/1 GB) with a 10 GB
+Block Storage volume mounted at `/data`, fronted by an on-host Caddy TLS edge
+(managed Let's Encrypt) honoring `x-forwarded-proto`
+(`RELAYER_REQUIRE_TLS=1` enforced in-process). Reference configs:
+`deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/cloud-init.yml`.
 
 ### 1.2 Custody: **Cloud KMS** (not dedicated HSM) for the beta
 
@@ -65,41 +68,13 @@ from the Paperclip secret store / provider secret manager, never committed.
 | `RELAYER_PORT` | 8081 (behind LB) | config |
 | `RELAYER_REQUIRE_TLS` | `1` | checklist §3 |
 | `RELAYER_RATE_PER_MIN` | `60` | checklist §4 runbook default |
-| `RELAYER_ALLOWED_ORIGINS` | `https://app.mydaywas.com` (exact app origin; comma-separated list; unset/empty = closed) | config (`relayer/fly.toml` `[env]`) |
-| `RELAYER_CLIENT_IP_HEADER` | `fly-client-ip` (platform-set header read for the rate-shaping client IP; falls back to the trusted last hop of `x-forwarded-for`, then the socket address) | config (`relayer/fly.toml` `[env]`) |
 | `RELAYER_ALERT_WEBHOOK` | ops SNS/PagerDuty ingress URL | secret store |
-| `RELAYER_PUBLISH_SECRET` | **mandatory** in the production profile — shared secret for the `x-relayer-auth` header on `POST /v1/publish` (fail-closed boot without it) | secret store |
 | `RELAYER_DB_PATH` | local persistent volume path | checklist §2 |
 | `RELAYER_CUSTODY` | `kms` (+ `RELAYER_KMS_*` per `docs/PRODUCTION-IAM.md`) | config + secret store |
 | `RELAYER_SUBMITTER` | `dry-run` (default; real cutover CISO-gated) | config |
 | `RELAYER_CHAIN_RPC` / `RELAYER_CHAIN_ID` / `RELAYER_CHAIN_ADDRESS` | production L2 RPC + expected chain id + address | config (§1.3) |
 | `RELAYER_BUILD_REVISION` | git sha | CI/deploy |
 | `VITE_RELAYER_URL` (app build) | `https://relayer.mydaywas.com` | §1.4 |
-| `VITE_COLLECT_URL` (app build) | `https://mydaywas.com/api/collect` (cross-origin to the OBS-125 collector on the landing site; the CSP `connect-src` allow-list carries `https://mydaywas.com`) | §1.4/§9 |
-
-### 2.1 Operator publish auth and client-IP header (M1/H1, OBS-760)
-
-- **`RELAYER_PUBLISH_SECRET`** — the shared secret the operator publish endpoint
-  `POST /v1/publish` requires in the **`x-relayer-auth`** request header. The
-  app ingest path `POST /v1/signals` does **not** use this header. The relayer
-  compares the value constant-time and returns `401` on a missing or invalid
-  header. **It is mandatory in the production profile:** with the durable
-  profile (`RELAYER_DB_PATH` set) the relayer **refuses to start** without it
-  (`refusing to start: production profile … requires RELAYER_PUBLISH_SECRET`).
-  Provision it through the platform secret store — **not** a file, **not** a
-  committed value; only the secret **name** appears in the repo.
-  `RELAYER_PUBLISH_AUTH_HEADER` optionally overrides the header name (default
-  `x-relayer-auth`). **Rotation:** set the new secret in the platform secret
-  store and restart the machine; in-flight requests still carrying the old
-  header get `401` until the calling operator is updated.
-- **`RELAYER_CLIENT_IP_HEADER`** — the platform header the relayer reads for
-  the client IP used by rate shaping (default `fly-client-ip`, set by the Fly
-  edge). When it is absent the relayer uses the **trusted last hop** of
-  `x-forwarded-for` (the value appended by our own proxy) and ignores the
-  attacker-controlled leftmost value; failing both, the socket address. If the
-  platform stops setting this header (or the key is dropped/renamed), rate
-  shaping silently keys on the wrong source and the H1 flood protection is
-  weaker than it looks.
 
 Full contract + injection paths: `relayer/.env.production.example` and
 `deploy/README.md`. Decision records: `docs/PRODUCTION-DEPLOY-MODEL.md`,
@@ -108,74 +83,32 @@ Full contract + injection paths: `relayer/.env.production.example` and
 
 ## 3. Runbook (deployment)
 
-All commands [gated] per §6; placeholders (`mydaywas-relayer` app, `iad`
-region, `mydaywas_relayer_data` volume) come from `relayer/fly.toml` and are
-substituted at provisioning. The ordered sequence of record is
-`deploy/README.md` → Deploy [gated] (Steps 1–7); the same steps, condensed:
-
 1. **Pre-flight gates:** OBS-237 written sign-off recorded; OBS-228 M6
    complete; CISO control sign-off (stage 6) complete. Abort if any missing.
 2. **Provision** hosting within the envelope; attach KMS key objects (§1.2);
-   inject env from the secret store — **including the mandatory
-   `RELAYER_PUBLISH_SECRET`** (the production profile refuses to start without
-   it, so provision it here, before the first deploy). Create/import the app
-   first with `fly launch --config relayer/fly.toml --no-deploy`.
-3. **Volume [before the first deploy]:** create the persistent volume named in
-   `relayer/fly.toml` `[[mounts]]` (`mydaywas_relayer_data`, mounted at
-   `/data`) in the app's region — a machine cannot mount a volume that does
-   not exist:
-   `fly volumes create mydaywas_relayer_data --app mydaywas-relayer --region iad`
-   (https://fly.io/docs/flyctl/volumes-create/).
-4. **Custom domain + TLS:** attach the relayer origin of record and provision
-   its certificate — `fly launch` creates only the `*.fly.dev` hostname, and
-   `force_https = true` does not create a custom-domain certificate:
-   `fly certs add relayer.mydaywas.com --app mydaywas-relayer`
-   (https://fly.io/docs/flyctl/certs-add/).
-5. **Build + deploy the relayer from the repo root:** `fly deploy relayer`.
-   `relayer` is flyctl's working directory, so it reads `relayer/fly.toml` and
-   `relayer/Dockerfile` there and uses `relayer/` as the Docker build context —
-   the relayer's own manifest (`typecheck`/`test`), `tsconfig.json`,
-   `vitest.config.mts`, `src/`, `test/`, exactly what CI builds with
-   `context: relayer`.
-   Then `GET /healthz` returns 200 over TLS via the LB with
+   inject env from the secret store.
+3. **Deploy relayer**; `GET /healthz` returns 200 over TLS via the LB with
    the readiness body (`docs/PRODUCTION-DEPLOYMENT.md` → OBS-313 D2):
    `ok`, `service`, `buildRevision`, `uptimeSec`, `submitter` (dry-run/real),
    `custody` (provider + versioned `blinderKeyId`/`signerKeyId`), `db`
    (backend + reachable); internal probe on plain HTTP also 200 (healthz is
    TLS-exempt by design). No secrets or payload data in the body.
-6. **DNS record [Netlify DNS, not the registrar]:** create
-   `relayer.mydaywas.com` as a CNAME to the app's CNAME target (the unique
-   `*.fly.dev` hostname shown by `fly certs add` / `fly certs setup`;
-   https://fly.io/docs/networking/custom-domain/) in the **Netlify DNS** zone
-   `mydaywas.com` (zone id `6ad5a320…`) with the managed
-   `netlify-obsanity-token` secret. Wait for resolution, confirm the
-   certificate is issued (`fly certs check relayer.mydaywas.com`), and verify
-   `https://relayer.mydaywas.com/healthz` returns **200 over TLS** before any
-   traffic (`docs/PRODUCTION-DOMAIN-DECISION.md`).
-7. **Deploy contract** to the approved production chain via
+4. **Deploy contract** to the approved production chain via
    `contracts/deploy.mjs` (Sepolia-gated key path today; production chain per
    §1.3 written approval). Record address + tx + block in
    `docs/CONTRACT-ADDRESSES.md`.
-8. **Verify on-chain address matches repo source:** recompile with
+5. **Verify on-chain address matches repo source:** recompile with
    `contracts/compile.mjs` (solc 0.8.24, optimizer 200, cancun) and diff the
    runtime bytecode at the deployed address against the compiled artifact —
    the same procedure used for the 2026-10-31 staging redeploy (first-divergence
    check). Selector `recordBatch` == `0x0f4d576c`.
-9. **Wire the app:** set `VITE_RELAYER_URL=https://relayer.mydaywas.com` and
-   `VITE_COLLECT_URL=https://mydaywas.com/api/collect` in the diary production
-   build (both are Netlify build-environment variables on the `mydaywas-app`
-   site — the same mechanism, not a committed value); attach
-   `app.mydaywas.com` to Netlify; confirm the landing CTA resolves. App URL
-   must return 200 over TLS. **`VITE_COLLECT_URL` unset ⇒ the mdw analytics
-   emitter is dormant** (no endpoint ⇒ no event; the D7/D13 pre-launch guard),
-   and the collector accepts the app origin `https://app.mydaywas.com` as its
-   only CORS origin — an absent/other origin gets no `Access-Control-Allow-Origin`.
-10. **Monitoring:** LB uptime probe on `GET /healthz`; alert sink
-    (`RELAYER_ALERT_WEBHOOK`) wired for all alert reasons — the sink now
-    carries **nine** reason codes (a superset of the required seven),
-    including the new `publication_missing` reason (checklist §5);
-    reconciliation-vs-`BatchRecorded` monitor live **before traffic** (CISO
-    OBS-235 condition).
+6. **Wire the app:** set `VITE_RELAYER_URL=https://relayer.mydaywas.com` in
+   the diary production build; attach `app.mydaywas.com` to Netlify; confirm
+   the landing CTA resolves. App URL must return 200 over TLS.
+7. **Monitoring:** LB uptime probe on `GET /healthz`; alert sink
+   (`RELAYER_ALERT_WEBHOOK`) wired for all alert reasons (checklist §5);
+   reconciliation-vs-`BatchRecorded` monitor live **before traffic** (CISO
+   OBS-235 condition).
 
 ## 4. Rollback path
 
@@ -195,18 +128,20 @@ substituted at provisioning. The ordered sequence of record is
 ## 5. Vendor quotes — recorded (OBS-357 `lean-envelope` rev 1)
 
 The five production lines are **already quoted** (vendor + list price, board
-approvals `063d6679` + `a04b7903`, envelope **$9.44/mo planned / $25.00/mo
-cap**):
+approvals `063d6679` + `a04b7903`, envelope cap **$25.00/mo**; re-quoted
+OBS-794 against Vultr list pricing after the board's 2026-11-05 provider
+change recorded in OBS-598 — planned total moves $9.44 → **$13.21/mo**,
+still inside the unchanged cap):
 
 | Line | Vendor | Quoted |
 | --- | --- | --- |
-| Relayer hosting (1 container/VM + persistent volume) | Fly.io | $3.86/mo |
+| Relayer hosting (Cloud Compute 1 vCPU/1 GB + Block Storage 10 GB + on-host Caddy TLS) | Vultr | $7.00/mo |
 | KMS (2 customer-managed keys: HMAC blinder + P-256 signer) | AWS | $4.01/mo |
 | Chain RPC (PAYG, inside the 30M CU free allowance) | Alchemy | $0.00/mo |
 | Monitoring/alerting (free tier + Slack incoming webhook) | Better Stack | $0.00/mo |
 | Inference (local LM Studio on shared internal hardware) | internal | $0.00/mo |
-| **Subtotal** | | **$7.87/mo** |
-| **Planned (subtotal + 20% contingency) / cap** | | **$9.44/mo / $25.00/mo** |
+| **Subtotal** | | **$11.01/mo** |
+| **Planned (subtotal + 20% contingency) / cap** | | **$13.21/mo / $25.00/mo** |
 
 **Named exclusions — each requires a fresh board decision before any spend:**
 dedicated HSM (~$2,100–2,400/mo), L1 chain (+$150–750/mo), live curated partner

@@ -1,0 +1,44 @@
+# OBS-794: TLS edge for the Vultr deployment model — Caddy terminates TLS
+# (managed Let's Encrypt certificate via HTTPS/HTTP-01 challenge) for
+# relayer.mydaywas.com and reverse-proxies to the relayer container.
+#
+# The process itself enforces the TLS edge (RELAYER_REQUIRE_TLS=1 → 426 on
+# any request whose x-forwarded-proto is not https), so this proxy is the
+# trusted edge, not the security boundary.
+#
+# Client IP (OBS-794 decision 4): Caddy (no trusted_proxies configured)
+# overwrites x-forwarded-for with the direct-socket peer — the real client
+# IP — so per-IP rate shaping keys on a value the client cannot spoof.
+# Vultr has no provider-set client-IP header (no fly-client-ip equivalent);
+# the trusted-last-hop x-forwarded-for is the chosen mechanism.
+#
+# OBS-1646 F1 (CISO release gate, belt-and-braces): the upstream request
+# carries only edge-observed values. Any client-supplied Fly-Client-IP is
+# deleted, and the X-Forwarded-* trio is SET (not merely defaulted) to what
+# Caddy itself observed on the connection — form chosen deliberately over
+# `header_up -X-Forwarded-*` deletions, which depend on Caddy's internal
+# ordering: a delete that landed after Caddy's own XFF/XFP computation would
+# strip the edge's value and collapse every client into the edge's socket
+# bucket. A set is order-safe. (Caddy ≥2.5 already ignores client-supplied
+# X-Forwarded-* from untrusted clients; this makes it explicit and
+# version-independent.) The relayer side of the control is
+# RELAYER_CLIENT_IP_HEADER="" in deploy/docker-compose.yml; the behavioral
+# regression is relayer/test/hardening.test.ts (forged Fly-Client-IP must not
+# change the shaping bucket).
+#
+# OBS-1646 F6: HSTS at the edge. Access logging stays OFF (default — no `log`
+# directive here writes access logs, and no directive ever logs request or
+# response bodies); only Caddy's own stderr startup/runtime log exists,
+# captured by the Docker json-file log driver.
+#
+# Caddy image pinned by digest in deploy/docker-compose.yml (F6).
+
+relayer.mydaywas.com {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy relayer:8081 {
+		header_up -Fly-Client-IP
+		header_up X-Forwarded-For "{http.request.remote.host}"
+		header_up X-Forwarded-Proto "{http.request.scheme}"
+		header_up X-Forwarded-Host "{http.request.host}"
+	}
+}

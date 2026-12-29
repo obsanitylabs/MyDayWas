@@ -35,14 +35,31 @@ inconsistent.
 ## 2. Network surface
 
 ### Ingress
-- **`443/tcp` (TLS) at the LB** → `8081/tcp` internal to the relayer process.
-  The process itself enforces `x-forwarded-proto: https`
-  (`RELAYER_REQUIRE_TLS=1`, `426` otherwise).
+- **`443/tcp` (TLS) at the on-host Caddy edge** (Vultr Cloud Compute
+  instance, `deploy/Caddyfile`; OBS-794 — no Vultr Load Balancer) →
+  `8081/tcp` internal to the relayer container. The process itself enforces
+  `x-forwarded-proto: https` (`RELAYER_REQUIRE_TLS=1`, `426` otherwise).
+- **Client IP:** trusted-last-hop `x-forwarded-for` — Caddy (no
+  `trusted_proxies`) overwrites XFF with the direct-socket peer, so per-IP
+  rate shaping keys on a spoof-safe value (OBS-794 decision; Vultr has no
+  provider edge header).
+- **Instance secrets:** Paperclip secret store → root-owned
+  `EnvironmentFile=/etc/mydaywas-relayer/env` (mode 0600) → compose
+  `env_file:` (OBS-794; replaces the retired platform secret-store CLI
+  path).
 - **`/healthz`** is the only probe surface (TLS-exempt by design so plain
-  local HTTP LB probes succeed; carries readiness data only — no payload data,
+  local HTTP edge probes succeed; carries readiness data only — no payload data,
   no secrets).
-- No other ports, no direct instance exposure (no SSH with password; any
-  ops access is via the platform's session tooling, which is audited).
+- **Ops SSH (OBS-1646 F3, CISO release gate):** Vultr has no audited
+  session-tooling equivalent, so ops access is **plain SSH, governed
+  explicitly**: key-only (`PasswordAuthentication no`,
+  `KbdInteractiveAuthentication no`), root login `prohibit-password`, a single
+  named non-root sudo user (`relayerops`, key material from the Paperclip
+  secret store at provision time), `22/tcp` allowed **only from the recorded
+  ops source CIDR** — enforced twice (host `ufw` in `deploy/cloud-init.yml`
+  and the Vultr firewall group), default-deny inbound otherwise.
+  No password path exists: platform-side `ssh_pwauth: false` closes the Vultr
+  rebuild/reset password route.
 
 ### Egress (allow-list)
 | Destination | Purpose |
@@ -60,9 +77,9 @@ above + DNS).
 
 | Secret | Source | Reach |
 | --- | --- | --- |
-| `RELAYER_ALERT_WEBHOOK` | Paperclip secret store → platform secret store | runtime env, never logged (alert sink sends reason+day only) |
-| `RELAYER_EOA_SECRET_KEY` | Paperclip secret store (CISO custody handover per checklist §7) → platform secret store | in-memory only: signs EIP-155 legacy txs; validated against `RELAYER_EOA_ADDRESS` at boot, never printed |
-| KMS provider credentials | Workload identity (IAM role / workload identity federation) — **not** static keys, **not** env | the ops adapter (`RELAYER_KMS_OPS_MODULE`) resolves them from the platform identity |
+| `RELAYER_ALERT_WEBHOOK` | Paperclip secret store → root-owned EnvironmentFile (mode 0600) | runtime env, never logged (alert sink sends reason+day only) |
+| `RELAYER_EOA_SECRET_KEY` | Paperclip secret store (CISO custody handover per checklist §7) → root-owned EnvironmentFile (mode 0600) | in-memory only: signs EIP-155 legacy txs; validated against `RELAYER_EOA_ADDRESS` at boot, never printed |
+| KMS provider credentials | **Dedicated Vultr-only AWS IAM principal** (see §3a) → root-owned EnvironmentFile (mode 0600) | consumed by the ops adapter (`RELAYER_KMS_OPS_MODULE`) from the EnvironmentFile env |
 | `RELAYER_KMS_OPS_MODULE` | Installed on the image at provision time (deploy-time config; SDK config only, no key material) | filesystem path |
 
 Non-secret config (`RELAYER_PORT`, `RELAYER_REQUIRE_TLS`,
@@ -70,6 +87,57 @@ Non-secret config (`RELAYER_PORT`, `RELAYER_REQUIRE_TLS`,
 `RELAYER_CHAIN_ID`, `RELAYER_CHAIN_ADDRESS`, `RELAYER_EOA_ADDRESS`,
 `RELAYER_KMS_*`, `RELAYER_BUILD_REVISION`) is platform env, injected at deploy
 time per `deploy/README.md`.
+
+## 3a. Vultr → AWS KMS credential model (OBS-1646 F2 — decision of record)
+
+**Decision (CTO, 2026-12-29): option (a) — a dedicated, Vultr-only AWS IAM
+principal, scoped to the two key ARNs, with 90-day rotation and source-IP
+restriction.** Vultr Cloud Compute provides no workload-identity/OIDC
+federation and no managed session broker, so the earlier §3 wording ("IAM role
+/ workload identity federation — not static keys, not env") is **not
+achievable on Vultr** and is superseded by this section (recorded as the
+material deviation the CISO verdict requires us to own).
+
+Shape:
+
+- **Principal:** one dedicated AWS IAM *user* `mydaywas-relayer-vultr` (no
+  console access, no other policies attached), used **only** by the Vultr
+  relayer instance — never by CI, developers, or any other workload.
+- **Policy scope:** exactly `kms:GenerateMac` + `kms:VerifyMac` on
+  `RELAYER_KMS_BLINDER_KEY_ARN` and `kms:Sign` + `kms:Verify` on
+  `RELAYER_KMS_SIGNER_KEY_ARN` — nothing else. No `decrypt`/`encrypt`, no KMS
+  admin plane, no account-level `kms:*` (see §1). The statement resource list
+  is the two ARNs, not the account.
+- **Source-IP restriction:** an `aws:SourceIp` condition on the statement
+  limited to the relayer instance's reserved static IP (single IP, /32).
+  A stolen credential used from anywhere else is refused by AWS.
+- **Credential storage:** the access key pair lives ONLY in the root-owned
+  `EnvironmentFile=/etc/mydaywas-relayer/env` (mode 0600, root:root) written
+  from the Paperclip secret store at provision time — same path, contract, and
+  fail-closed boot guard as the other instance secrets. Never in the repo,
+  never in the image, never on a command line.
+- **Rotation:** 90-day hard rotation, recorded in
+  `docs/PRODUCTION-CHECKLIST.md` §1a cadence: create the new key version,
+  update the EnvironmentFile + Paperclip secret store, restart the container,
+  verify `/healthz` custody readiness, then deactivate + delete the old key
+  after the verification window. Rotation is a human + runbook action (the
+  principal has no self-service IAM permissions by construction).
+- **Blast-radius statement (required by the verdict):** the host now holds the
+  EOA hot key, the alert-sink URL, and the KMS credential in one root-owned
+  file on one VPS. Accepted residual (also recorded in `deploy/README.md` →
+  Backups & secrets-on-host): the principal can neither decrypt data nor
+  administer KMS; its only powers are blind mac/sign/verify on two key
+  objects, and `aws:SourceIp` pins it to the box it already lives on. Loss of
+  the box triggers the incident runbook (`pause()` brake first, rotate both
+  KMS key versions + the EOA key per checklist §1/§6).
+
+**Rejected alternatives (for the record):** (b) a credential broker — adds a
+second host + secret store to a single-writer topology and a second
+high-value target, with no latency/blast-radius win over (a) + `aws:SourceIp`;
+(c) federating to a different KMS provider that supports Vultr-adjacent
+workload identity — changes the custody surface the audits reviewed
+(`KmsCustody` + keyIds of record), violating the verdict's "no change to the
+audited surface" gate condition.
 
 ## 4. Storage
 
