@@ -155,8 +155,12 @@ runcmd:
     grep -q '/dev/vdb' /etc/fstab || \
       echo '/dev/vdb /data ext4 defaults,nofail 0 2' >> /etc/fstab
     mount -a
-  # Relayer data dir owned by the container's non-root service user
-  # (relayer/Dockerfile: uid/gid per node:24-slim 'relayer' system user).
+  # Relayer data dir owned by the container's non-root service user —
+  # uid/gid pinned to 999:999 on BOTH sides (F-AUD-1, OBS-1648): the image
+  # pins its 'relayer' system user to uid/gid 999 (relayer/Dockerfile), and
+  # the host group below mirrors gid 999 so the numeric ownership resolves.
+  - |
+    getent group 999 >/dev/null 2>&1 || groupadd --system --gid 999 relayer
   - |
     install -d -o 999 -g 999 -m 0750 /data
   # R8: host directory for the deploy-time KMS ops adapter (module +

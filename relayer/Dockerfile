@@ -24,8 +24,13 @@ RUN npm run typecheck && npm test
 FROM node:24-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
-# Non-root service identity.
-RUN groupadd --system relayer && useradd --system --gid relayer --home-dir /app relayer
+# Non-root service identity, pinned to uid/gid 999 (F-AUD-1, OBS-1648):
+# useradd/groupadd --system alone auto-allocate the first free system
+# uid/gid (~101-105 on node:24-slim), which would not match the host-side
+# 999:999 ownership cloud-init provisions for the /data volume and
+# /opt/relayer/kms-ops (deploy/cloud-init.yml) — a fail-closed mismatch, but
+# inconsistent. Pinned so container identity == host-side ownership.
+RUN groupadd --system --gid 999 relayer && useradd --system --uid 999 --gid relayer --home-dir /app relayer
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src

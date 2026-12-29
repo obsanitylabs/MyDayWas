@@ -315,6 +315,16 @@ describeIfDeploy(
       expect(fileText(DEPLOY_README)).toContain("KMS ops adapter provisioning");
     });
 
+    it("F-AUD-1 (OBS-1648): the relayer uid/gid is pinned to 999 on both the image and host side", () => {
+      const dockerfile = fileText(DOCKERFILE);
+      expect(dockerfile).toMatch(/groupadd --system --gid 999 relayer/);
+      expect(dockerfile).toMatch(/useradd --system --uid 999 --gid relayer/);
+      const cloudInit = fileText(CLOUD_INIT);
+      expect(cloudInit).toContain("install -d -o 999 -g 999 -m 0750 /data");
+      expect(cloudInit).toContain("install -d -o 999 -g 999 -m 0750 /opt/relayer/kms-ops");
+      expect(cloudInit).toMatch(/groupadd --system --gid 999 relayer/);
+    });
+
     it("R1 (OBS-1648): compose pins RELAYER_CLIENT_IP_HEADER to the empty string", () => {
       expect(env().RELAYER_CLIENT_IP_HEADER).toBe("");
       expect(fileText(DEPLOY_README)).toContain('RELAYER_CLIENT_IP_HEADER=""');

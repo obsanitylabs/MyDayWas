@@ -95,9 +95,11 @@ Custody handover items are marked **[CISO]**.
   EOA signing key reachable on a single VPS — mitigated by KMS-side custody
   (§1) and the §6a host-compromise runbook.
 - **Provisioning verify (F7/OBS-1646, folded):** `/data` and
-  `/opt/relayer/kms-ops` are owned by the container service user's uid/gid
-  (cloud-init pins 999:999 per the `relayer` user in `relayer/Dockerfile`);
-  confirm `ls -ln /data` matches the running container's uid before traffic.
+  `/opt/relayer/kms-ops` are owned by the container service user's uid/gid —
+  both sides pinned to 999:999 (image: `--uid 999 --gid 999` for `relayer`
+  in `relayer/Dockerfile`; host: cloud-init creates the gid-999 group and
+  chowns the dirs). Confirm `ls -ln /data` matches the running container's
+  uid (`docker exec … id relayer` or `id -u`) before traffic.
 - SQLite durable store (`RELAYER_DB_PATH`): local volume only (WAL is
   local-disk; multi-instance shares a host/local volume or single-writer
   topology — CISO precondition from OBS-234). No network filesystems.
@@ -132,6 +134,13 @@ Custody handover items are marked **[CISO]**.
   `CustodyUsageMonitor` raise into the SAME `Alerts` instance (the CLI wires
   `custody_usage_anomaly` onto the injected instance), so custody anomalies
   are queryable alongside every other reason in the in-process ring.
+- **R2 (OBS-1648) boot-smoke contribution to the usage counter (Chief
+  Auditor note, recorded for the weekly ops-review baseline):** the
+  pre-traffic KMS smoke routes through `CustodyUsageMonitor`, adding
+  3 blinding + 1 signing ops to the wall-clock UTC day's counter at every
+  boot (and each restart). Harmless against the anomaly thresholds
+  (absolute floor 200, spike ×5), but the baseline a reviewer compares
+  against includes this fixed boot overhead on smoke days.
 - **R7 (OBS-1648) — delivery durability (documented contract):** webhook
   delivery is a SINGLE best-effort fire-and-forget `fetch` — no retry, no
   queue. The durability contract is (a) the bounded in-process ring (M2:
