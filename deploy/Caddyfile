@@ -1,0 +1,44 @@
+# OBS-794 + OBS-1648: TLS edge for the Vultr deployment model — Caddy
+# terminates TLS (managed Let's Encrypt certificate via HTTPS/HTTP-01
+# challenge) for relayer.mydaywas.com and reverse-proxies to the relayer
+# container.
+#
+# The process itself enforces the TLS edge (RELAYER_REQUIRE_TLS=1 → 426 on
+# any request whose x-forwarded-proto is not https), so this proxy is the
+# trusted edge, not the security boundary.
+#
+# R1 (OBS-1648) client IP for rate shaping: Caddy (no trusted_proxies
+# configured) OVERWRITES x-forwarded-for with the direct-socket peer — the
+# real client IP — ignoring any client-supplied XFF chain. Vultr has no
+# provider-set client-IP header (no fly-client-ip equivalent), so the
+# compose config pins RELAYER_CLIENT_IP_HEADER="" and the relayer keys
+# per-IP rate shaping on the trusted LAST hop of x-forwarded-for, a value
+# the client cannot spoof. Belt and braces, the proxy ALSO forces a
+# dedicated header with the socket peer (header_up below) that ops can
+# verify against; the relayer does not read it while the pin is "".
+#
+# R5 (OBS-1648) request logging: ACCESS LOGGING STAYS OFF — no `log`
+# directive in this site block, so Caddy emits lifecycle logs only (no
+# request lines, no headers). If access logging is ever turned on, it MUST
+# redact the operator auth header, which Caddy does not auto-redact
+# (it only redacts Cookie / Authorization / Proxy-Authorization):
+#
+#   log {
+#       output file /data/access.log
+#       format filter {
+#           wrap json
+#           fields {
+#               request>headers>x-relayer-auth replace "REDACTED"
+#           }
+#       }
+#   }
+#
+# Request BODIES are never logged by Caddy in any mode; the relayer itself
+# logs no payload content (relayer/src/log.ts).
+
+relayer.mydaywas.com {
+	reverse_proxy relayer:8081 {
+		# R1: force the dedicated client-IP header to the socket peer.
+		header_up X-Real-Client-IP {remote_host}
+	}
+}

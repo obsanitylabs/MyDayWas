@@ -81,6 +81,14 @@ export interface RelayerConfig {
    */
   requireTls?: boolean;
   /**
+   * R7 (OBS-1648): inject the SHARED Alerts instance so every raiser — the
+   * server paths AND the custody usage monitor (CustodyUsageMonitor wraps
+   * custody with the same instance in the CLI wiring) — writes into ONE
+   * in-process evidence ring. When unset, the server creates its own
+   * instance from `alertSink` (staging/tests).
+   */
+  alerts?: Alerts;
+  /**
    * OBS-313 D2: readiness data for GET /healthz. No secrets, no payload data.
    * `dbProbe` is a cheap liveness query against the durable backend.
    */
@@ -116,6 +124,34 @@ export function secretMatches(provided: string, expected: string): boolean {
   const a = createHash("sha256").update(provided, "utf8").digest();
   const b = createHash("sha256").update(expected, "utf8").digest();
   return timingSafeEqual(a, b);
+}
+
+/**
+ * R1 (OBS-1648): production boot assertion on the rate-shaping client-IP
+ * source. The durable production profile must PIN the source explicitly:
+ *  - unset ⇒ refuse (an implicit default can silently point at a header no
+ *    edge of record sets);
+ *  - `fly-client-ip` ⇒ refuse (Fly-edge-specific; on any other edge — Vultr
+ *    included — Caddy passes an attacker-supplied `fly-client-ip` through,
+ *    which defeats per-IP flood protection);
+ *  - `""` (or any explicit non-Fly header name) ⇒ allowed. On the Vultr
+ *    reference edge, `""` = the deterministic TRUSTED LAST hop of
+ *    `x-forwarded-for`, which the on-host Caddy (no trusted_proxies)
+ *    overwrites with the direct socket peer (deploy/Caddyfile).
+ * Staging (no durable profile) is unconstrained.
+ */
+export function clientIpSourceError(
+  productionProfile: boolean,
+  headerValue: string | undefined,
+): string | null {
+  if (!productionProfile) return null;
+  if (headerValue === undefined) {
+    return 'the production profile must pin RELAYER_CLIENT_IP_HEADER explicitly — set "" for the deterministic x-forwarded-for last hop (the on-host Caddy edge overwrites XFF with the direct socket peer; OBS-1648 R1)';
+  }
+  if (headerValue.trim().toLowerCase() === "fly-client-ip") {
+    return 'RELAYER_CLIENT_IP_HEADER="fly-client-ip" is Fly-edge-specific and attacker-settable on any other edge — it defeats per-IP rate shaping (OBS-1648 R1); set "" (x-forwarded-for last hop) instead';
+  }
+  return null;
 }
 
 /**
@@ -217,7 +253,9 @@ export function createSignalServer(custody: KeyCustody, cfg: RelayerConfig = {})
   /** M3/OBS-775: present only when reconciliation is configured. */
   reconciliation?: ReconciliationMonitor;
 } {
-  const alerts = new Alerts(cfg.alertSink);
+  // R7 (OBS-1648): one shared Alerts instance — the injected one when the
+  // CLI provides it, otherwise a fresh one over the configured sink.
+  const alerts = cfg.alerts ?? new Alerts(cfg.alertSink);
   // One ledger per relayer instance (per-day + per-instance scoping, F2/F3 design).
   const ledger = cfg.ledger ?? new MemoryPublicationLedger();
   const store = cfg.store ?? new SignalStore((t, d, s) => custody.cellToken(t, d, s));
@@ -569,7 +607,7 @@ export function custodyProfileError(env: {
 
 /** CLI entrypoint (staging + production config switches). */
 if (process.argv[1] && process.argv[1].endsWith("server.ts")) {
-  const { LocalDevCustody, CustodyUsageMonitor, KmsCustody } = await import("./keycustody.ts");
+  const { LocalDevCustody, CustodyUsageMonitor, KmsCustody, runKmsSmoke } = await import("./keycustody.ts");
   const { AggregateSentimentSignalsSubmitter, DryRunSubmitter } = await import("./chain.ts");
   const { RpcCountsReader, RpcLegacySender, MAINNET_CHAIN_ID } = await import("./chainrpc.ts");
   // F3 (OBS-228): RELAYER_DB_PATH switches the relayer onto the durable
@@ -594,6 +632,13 @@ if (process.argv[1] && process.argv[1].endsWith("server.ts")) {
   // production process without it would expose the one-shot publish claim.
   if (dbPath && !process.env.RELAYER_PUBLISH_SECRET) {
     console.error("refusing to start: production profile (RELAYER_DB_PATH) requires RELAYER_PUBLISH_SECRET (operator auth on /v1/publish)");
+    process.exit(1);
+  }
+  // R1 (OBS-1648): the production profile must PIN the rate-shaping
+  // client-IP source (refuses unset or the attacker-settable fly-client-ip).
+  const ipHeaderError = clientIpSourceError(dbPath !== undefined, process.env.RELAYER_CLIENT_IP_HEADER);
+  if (ipHeaderError) {
+    console.error(`refusing to start: ${ipHeaderError}`);
     process.exit(1);
   }
   // ---- OBS-313 D1: custody provider (default = local dev) ------------------
@@ -624,6 +669,10 @@ if (process.argv[1] && process.argv[1].endsWith("server.ts")) {
   // OBS-87: alert-sink wiring. RELAYER_ALERT_WEBHOOK forwards alert reason
   // codes + day resolution (never payload data) to the ops webhook (e.g. an
   // SNS/PagerDuty ingress). Unset = alerts stay in-process only.
+  // R7 (OBS-1648) delivery durability: this is a SINGLE best-effort
+  // fire-and-forget POST — no retry, no queue. The durability contract is
+  // the bounded in-process evidence ring (Alerts, M2) plus the alert-sink
+  // receipt check in the weekly ops review (docs/PRODUCTION-CHECKLIST.md §5).
   const webhook = process.env.RELAYER_ALERT_WEBHOOK;
   const alertSink = webhook
     ? (a: Alert) => {
@@ -637,9 +686,28 @@ if (process.argv[1] && process.argv[1].endsWith("server.ts")) {
         });
       }
     : undefined;
+  // R7 (OBS-1648): ONE shared Alerts instance for the whole process — the
+  // server AND the custody usage monitor raise into the same evidence ring,
+  // so `custody_usage_anomaly` is queryable alongside every other reason
+  // via alerts.list() (previously the monitor held a separate instance).
+  const sharedAlerts = new Alerts(alertSink);
   // OBS-87: usage-anomaly monitoring on key usage (custody_usage_anomaly).
   // Shares the production alert sink so custody anomalies reach ops too.
-  const custody = new CustodyUsageMonitor(innerCustody, new Alerts(alertSink));
+  const custody = new CustodyUsageMonitor(innerCustody, sharedAlerts);
+  // R2 (OBS-1648) / OBS-237 condition (a): pre-traffic KMS smoke. In kms
+  // mode, prove the ops adapter end-to-end (mac + sign + verify round-trip)
+  // BEFORE the listener opens; any mismatch is a hard, fail-closed boot
+  // refusal — no production traffic until it passes. (The first publish is
+  // no longer the first exercise of the round-trip.)
+  if (custodyMode === "kms") {
+    try {
+      await runKmsSmoke(custody);
+      log("server", "KMS smoke ok: mac + sign + verify round-trip through the ops adapter");
+    } catch (e) {
+      console.error(`[relayer:custody] KMS smoke failed — refusing to start (no production traffic before it passes): ${(e as Error).message}`);
+      process.exit(1);
+    }
+  }
 
   // ---- OBS-313 D1: real-submitter path selectable by configuration ---------
   // DEFAULT = dry-run. The real cutover stays gated on the CISO re-verification
@@ -692,13 +760,20 @@ if (process.argv[1] && process.argv[1].endsWith("server.ts")) {
       ? Number(process.env.RELAYER_RATE_PER_MIN)
       : undefined,
     requireTls: process.env.RELAYER_REQUIRE_TLS === "1",
-    // M1: trusted edge client-IP header (Fly sets Fly-Client-IP; lower-cased).
-    clientIpHeader: process.env.RELAYER_CLIENT_IP_HEADER ?? "fly-client-ip",
+    // M1: trusted edge client-IP header. R1 (OBS-1648): the implicit
+    // `fly-client-ip` default is GONE — the production boot guard
+    // (clientIpSourceError) requires the durable profile to pin the var
+    // explicitly (the Vultr compose pins ""), and staging defaults to ""
+    // (x-forwarded-for last hop / socket address).
+    clientIpHeader: process.env.RELAYER_CLIENT_IP_HEADER ?? "",
     // H1: operator auth on /v1/publish — secret from the environment only.
     publishAuth: process.env.RELAYER_PUBLISH_SECRET
       ? { secret: process.env.RELAYER_PUBLISH_SECRET, headerName: process.env.RELAYER_PUBLISH_AUTH_HEADER }
       : undefined,
     alertSink,
+    // R7 (OBS-1648): share ONE Alerts instance between the custody usage
+    // monitor and every server path (single in-process evidence ring).
+    alerts: sharedAlerts,
     chain,
     // D2: readiness surface. Build revision is the public git sha, injected
     // by CI/deploy (no secrets).
