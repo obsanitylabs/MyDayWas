@@ -1,0 +1,175 @@
+#cloud-config
+# OBS-794 + OBS-1648: instance bootstrap (cloud-init) for the Vultr
+# deployment model. PLACEHOLDERS ONLY — no secrets here; secret values land
+# at provision time via the root-owned EnvironmentFile written from the
+# Paperclip secret store. Provisioning is GATED on the OBS-237 external
+# written sign-off + the CISO control set (docs/PRODUCTION-DEPLOYMENT.md §6;
+# OBS-1640 security-verdict conditions) and on the CFO Vultr re-quote. No
+# vendor account/instance/volume is created by this file — it is the
+# reference config applied at provisioning once the gates clear.
+#
+# R4 (OBS-1648) host hardening implemented here:
+#   - SSH: key-only (password + keyboard-interactive + root login disabled).
+#   - Management surface: SSH restricted to the provision-time management
+#     CIDR (MGMT_CIDR in /etc/mydaywas-relayer/provision.env). If the CIDR
+#     is absent, SSH stays BLOCKED (fail closed; the Vultr web console is
+#     the break-glass path) — the host is never reachable on 22 from 0.0.0.0/0.
+#   - Host firewall (ufw): default-deny incoming; allow 80/tcp, 443/tcp,
+#     443/udp (HTTP/3) only. Recommend the same shape as a Vultr Firewall
+#     Group at provisioning (defense in depth).
+#   - unattended-upgrades enabled (daily security updates; patch SLA in
+#     deploy/README.md §"Host hardening + patch SLA").
+#
+# R3 (OBS-1648) KMS credential binding — PRIMARY: AWS IAM Roles Anywhere.
+# The host presents an X.509 instance certificate registered against a
+# Roles Anywhere trust anchor; aws_signing_helper exchanges it for
+# short-lived credentials scoped to the least-privilege role
+# (docs/PRODUCTION-IAM.md §1), refreshed every 15 minutes into
+# /etc/mydaywas-relayer/aws-credentials (0600) and read by the ops adapter
+# inside the container via AWS_SHARED_CREDENTIALS_FILE. NO long-lived AWS
+# key material lives on the host. Fallback (narrowly-scoped static IAM key
+# in the 0600 EnvironmentFile + rotation runbook): docs/PRODUCTION-CHECKLIST.md §2.
+
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - ufw
+  - unattended-upgrades
+  - jq
+
+write_files:
+  - path: /etc/mydaywas-relayer/README
+    permissions: "0644"
+    content: |
+      Secrets directory. The runbook writes /etc/mydaywas-relayer/env
+      (root:root, mode 0600) from the Paperclip secret store at provision
+      time; compose reads it via env_file. Never commit values.
+      /etc/mydaywas-relayer/provision.env (0600) carries the non-secret
+      provision-time inputs: MGMT_CIDR (management CIDR for the SSH rule)
+      and, when Roles Anywhere is used, the RA_TRUST_ANCHOR_ARN /
+      RA_PROFILE_ARN / RA_ROLE_ARN parameters.
+  - path: /etc/ssh/sshd_config.d/60-mydaywas-hardening.conf
+    permissions: "0644"
+    content: |
+      # R4 (OBS-1648): key-only SSH, no root login, no interactive fallback.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      ChallengeResponseAuthentication no
+      PermitRootLogin no
+      X11Forwarding no
+      AllowTcpForwarding no
+      MaxAuthTries 3
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      # R8/R4 (OBS-1648): daemon-level no-new-privileges default + bounded
+      # json-file logs (disk-fill guard; containers also set their own caps).
+      {
+        "no-new-privileges": true,
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "10m", "max-file": "3" }
+      }
+  - path: /usr/local/bin/relayer-aws-cred-refresh.sh
+    permissions: "0700"
+    content: |
+      #!/bin/sh
+      # R3 (OBS-1648): refresh short-lived Roles Anywhere credentials into a
+      # root-only file the container reads. Parameters come from
+      # /etc/mydaywas-relayer/provision.env (non-secret ARNs); the private
+      # key of the instance certificate is 0600 on this host only.
+      set -eu
+      . /etc/mydaywas-relayer/provision.env
+      umask 077
+      out=$(/usr/local/bin/aws_signing_helper credential-process \
+        --certificate /etc/mydaywas-relayer/roles-anywhere/instance.crt \
+        --private-key /etc/mydaywas-relayer/roles-anywhere/instance.key \
+        --trust-anchor-arn "$RA_TRUST_ANCHOR_ARN" \
+        --profile-arn "$RA_PROFILE_ARN" \
+        --role-arn "$RA_ROLE_ARN")
+      {
+        echo '[default]'
+        printf 'aws_access_key_id=%s\n'     "$(printf '%s' "$out" | jq -r .AccessKeyId)"
+        printf 'aws_secret_access_key=%s\n' "$(printf '%s' "$out" | jq -r .SecretAccessKey)"
+        printf 'aws_session_token=%s\n'     "$(printf '%s' "$out" | jq -r .SessionToken)"
+      } > /etc/mydaywas-relayer/aws-credentials.tmp
+      chmod 600 /etc/mydaywas-relayer/aws-credentials.tmp
+      mv /etc/mydaywas-relayer/aws-credentials.tmp /etc/mydaywas-relayer/aws-credentials
+  - path: /etc/systemd/system/relayer-aws-cred.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Refresh Roles Anywhere credentials for the relayer ops adapter (OBS-1648 R3)
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/relayer-aws-cred-refresh.sh
+  - path: /etc/systemd/system/relayer-aws-cred.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Refresh Roles Anywhere credentials every 15 minutes
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=15min
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  # R4: apply SSH hardening (sshd_config.d drop-in above) and restart sshd.
+  - systemctl restart ssh
+  # R3: enable the Roles Anywhere credential refresher. The refresher fails
+  # closed until the instance certificate + ARNs are provisioned — the
+  # relayer container does not start before deploy/README.md pre-flight.
+  - systemctl daemon-reload
+  - systemctl enable --now relayer-aws-cred.timer
+  # R4: host firewall — default-deny; 80/443(+udp) public; SSH ONLY from
+  # the provision-time management CIDR. Fail closed: without MGMT_CIDR, 22
+  # stays closed (Vultr web console is the break-glass path).
+  - |
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow 80/tcp
+    ufw allow 443/tcp
+    ufw allow 443/udp
+    if [ -f /etc/mydaywas-relayer/provision.env ]; then
+      . /etc/mydaywas-relayer/provision.env
+    fi
+    if [ -n "${MGMT_CIDR:-}" ]; then
+      ufw allow from "${MGMT_CIDR}" to any port 22 proto tcp
+    else
+      logger -t mydaywas-hardening "MGMT_CIDR not set — SSH stays BLOCKED (fail closed); set /etc/mydaywas-relayer/provision.env and re-run the ufw block"
+    fi
+    ufw --force enable
+  # F3/OBS-234: format + mount the Vultr Block Storage volume as the
+  # persistent local volume at /data (single-writer SQLite WAL).
+  # PLACEHOLDER device — confirm the attached device at provision time.
+  - |
+    blkid /dev/vdb || mkfs.ext4 /dev/vdb
+  - |
+    mkdir -p /data
+    grep -q '/dev/vdb' /etc/fstab || \
+      echo '/dev/vdb /data ext4 defaults,nofail 0 2' >> /etc/fstab
+    mount -a
+  # Relayer data dir owned by the container's non-root service user —
+  # uid/gid pinned to 999:999 on BOTH sides (F-AUD-1, OBS-1648): the image
+  # pins its 'relayer' system user to uid/gid 999 (relayer/Dockerfile), and
+  # the host group below mirrors gid 999 so the numeric ownership resolves.
+  - |
+    getent group 999 >/dev/null 2>&1 || groupadd --system --gid 999 relayer
+  - |
+    install -d -o 999 -g 999 -m 0750 /data
+  # R8: host directory for the deploy-time KMS ops adapter (module +
+  # node_modules; provision per deploy/README.md §"KMS ops adapter
+  # provisioning") — bind-mounted read-only into the container.
+  - |
+    install -d -o 999 -g 999 -m 0750 /opt/relayer/kms-ops
+  # R3: roles-anywhere material directory (certificate provisioned by the
+  # runbook; key 0600, never in the repo or the task system).
+  - |
+    install -d -m 0700 /etc/mydaywas-relayer/roles-anywhere
+  - systemctl enable --now docker

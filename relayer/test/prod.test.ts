@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign as edSign, verify as verifyEd } from "node:crypto";
 import { getPublicKey as secpGetPublicKey } from "@noble/secp256k1";
 import { keccak_256 } from "@noble/hashes/sha3";
-import { KmsCustody, LocalDevCustody, parseVersionedKeyId, type KmsKeyOperations } from "../src/keycustody.ts";
+import { KmsCustody, LocalDevCustody, parseVersionedKeyId, runKmsSmoke, type KmsKeyOperations } from "../src/keycustody.ts";
 import { Alerts, type Alert } from "../src/log.ts";
 import { ReconciliationMonitor } from "../src/monitor.ts";
 import { createSignalServer, custodyProfileError } from "../src/server.ts";
@@ -189,6 +189,64 @@ describe("OBS-313 D8: reconciliation monitor + alert sink", () => {
     const badSigned = { ...bad, signature: await custody.signReconciliation(JSON.stringify(bad)) };
     await expect(monitor.check(badSigned)).resolves.toEqual({ status: "mismatch" });
     expect(sinkAlerts.at(-1)?.detail).toMatch(/dayId disagrees|publishedDelta|recordBatch/);
+  });
+});
+
+// ---- R2 (OBS-1648): pre-traffic KMS smoke (mac + sign + verify, fail closed)
+
+describe("OBS-1648 R2: runKmsSmoke round-trips through the ops adapter and fails closed", () => {
+  function healthyCustody(): KmsCustody {
+    const provider = new FakeProviderKeyStore();
+    provider.provisionMac("blinder");
+    provider.provisionSigner("signer");
+    const keyId = (purpose: "blinder" | "signer") =>
+      `aws-kms/${purpose}/v1#${createHash("sha256").update(`arn:...:${purpose}`).digest("hex").slice(0, 16)}`;
+    return new KmsCustody("aws-kms", { blinderKeyId: keyId("blinder"), signerKeyId: keyId("signer"), ops: provider.ops() });
+  }
+
+  it("passes on a healthy ops adapter (mac deterministic + input-distinguishing, sign→verify holds)", async () => {
+    await expect(runKmsSmoke(healthyCustody())).resolves.toBeUndefined();
+  });
+
+  it("fails closed on a degenerate mac (constant across inputs)", async () => {
+    const custody = healthyCustody();
+    const broken = new KmsCustody(custody.provider, {
+      blinderKeyId: await custody.blinderKeyId(),
+      signerKeyId: await custody.signerKeyId(),
+      ops: { mac: async () => "deadbeef", sign: (p: string) => custody.signReconciliation(p), verify: (p: string, s: string) => custody.verifyReconciliation(p, s) } as KmsKeyOperations,
+    });
+    await expect(runKmsSmoke(broken)).rejects.toThrow(/does not distinguish inputs/);
+  });
+
+  it("fails closed on a non-deterministic mac", async () => {
+    const custody = healthyCustody();
+    let n = 0;
+    const broken = new KmsCustody(custody.provider, {
+      blinderKeyId: await custody.blinderKeyId(),
+      signerKeyId: await custody.signerKeyId(),
+      ops: { mac: async () => `tok_${n++}`, sign: (p: string) => custody.signReconciliation(p), verify: (p: string, s: string) => custody.verifyReconciliation(p, s) } as KmsKeyOperations,
+    });
+    await expect(runKmsSmoke(broken)).rejects.toThrow(/not deterministic/);
+  });
+
+  it("fails closed when the signer round-trip breaks (verify rejects a good signature)", async () => {
+    const custody = healthyCustody();
+    const broken = new KmsCustody(custody.provider, {
+      blinderKeyId: await custody.blinderKeyId(),
+      signerKeyId: await custody.signerKeyId(),
+      ops: { mac: (m: string) => custody.cellToken(m, 0, "NEUTRAL"), sign: async () => "AA==", verify: async () => false } as KmsKeyOperations,
+    });
+    await expect(runKmsSmoke(broken)).rejects.toThrow(/round-trip through the ops adapter failed/);
+  });
+
+  it("fails closed on an unsound verifier (accepts a tampered payload)", async () => {
+    const custody = healthyCustody();
+    const broken = new KmsCustody(custody.provider, {
+      blinderKeyId: await custody.blinderKeyId(),
+      signerKeyId: await custody.signerKeyId(),
+      ops: { mac: (m: string) => custody.cellToken(m, 0, "NEUTRAL"), sign: (p: string) => custody.signReconciliation(p), verify: async () => true } as KmsKeyOperations,
+    });
+    await expect(runKmsSmoke(broken)).rejects.toThrow(/tampered payload/);
   });
 });
 

@@ -17,15 +17,19 @@ Chosen over the CFO's other two models:
 
 ## Provider + topology
 
-- **Provider class:** Fly.io / ECS Fargate / Railway (reference config:
-  `relayer/fly.toml`, next to the image it builds; final provider picked at
-  provisioning inside the same cost envelope). 
+- **Provider (OBS-794, board direction 2026-11-05 / OBS-598):** **Vultr
+  Cloud Compute + Block Storage + on-host Caddy TLS edge** (Fly.io retired;
+  reference config `deploy/docker-compose.yml` + `deploy/Caddyfile` +
+  `deploy/cloud-init.yml`). The OBS-1640 security verdict (CONDITIONAL
+  APPROVE) gates provisioning on the R1–R9 controls of OBS-1648 and on the
+  CFO Vultr re-quote.
 - **Topology: single writer.** One instance against one persistent volume
   (`/data`). Multi-instance would have to share a host/local volume; not
   planned for the beta — the single writer IS the deployment model (CISO
   OBS-234 precondition on WAL semantics).
-- **TLS:** terminates at the platform LB; the process enforces the edge
-  itself (`RELAYER_REQUIRE_TLS=1` → `426` on missing `x-forwarded-proto`).
+- **TLS:** terminates at the on-host Caddy edge (no Vultr Load Balancer);
+  the process enforces the edge itself (`RELAYER_REQUIRE_TLS=1` → `426` on
+  missing `x-forwarded-proto`).
 - **Image:** `relayer/Dockerfile` — typecheck + full vitest run inside the
   build; non-root service user; `HEALTHCHECK` on `GET /healthz`.
 
@@ -39,7 +43,7 @@ below are the recorded quote set, not estimates.
 
 | Item | Quoted |
 | --- | --- |
-| Fly.io relayer hosting (1 small container/VM + persistent volume) | $3.86/mo |
+| Relayer hosting (1 small container/VM + persistent volume) | Fly.io $3.86/mo — **superseded by OBS-794 Vultr migration; Vultr re-quote pending (CFO gate, OBS-1648)** |
 | AWS KMS — 2 customer-managed keys (HMAC blinder + P-256 signer) | $4.01/mo |
 | Alchemy RPC (PAYG, inside the 30M CU free allowance) | $0.00/mo |
 | Better Stack monitoring/alerting (free tier + Slack incoming webhook) | $0.00/mo |

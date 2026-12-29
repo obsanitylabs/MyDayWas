@@ -231,6 +231,56 @@ export class KmsCustody implements KeyCustody {
   }
 }
 
+/**
+ * R2 (OBS-1648) / OBS-237 condition (a): startup/pre-traffic KMS smoke.
+ *
+ * Exercises the FULL custody stack — blinding MAC, versioned keyIds, and
+ * artifact sign/verify — so every primitive reaches the provider-side key
+ * objects through the ops adapter (`KmsKeyOperations` for `KmsCustody`)
+ * BEFORE the production listener opens. Previously the mac/sign/verify
+ * round-trip only happened implicitly on the first publish; a broken adapter
+ * surfaced as a failed publish instead of a failed boot.
+ *
+ * Fail closed: THROWS on any mismatch or degenerate behavior (empty
+ * result, non-deterministic mac, input-indistinguishable mac, verify that
+ * accepts a tampered payload, or a broken signer round-trip). The
+ * production CLI calls this pre-traffic in `kms` mode and exits non-zero
+ * when it throws — no production traffic until it passes. Pure probe only:
+ * no store/ledger writes, no chain effects, fixed day 0 + a constant probe
+ * marker (no payload data).
+ */
+export const KMS_SMOKE_PROBE = "relayer-kms-smoke";
+
+export async function runKmsSmoke(custody: KeyCustody): Promise<void> {
+  const day = 0;
+  // (a) blinding MAC round-trip through the ops adapter: deterministic and
+  // input-distinguishing (catches an adapter that returns a constant or
+  // random value instead of a keyed HMAC).
+  const token = await custody.cellToken(KMS_SMOKE_PROBE, day, "NEUTRAL");
+  if (token === "") throw new Error("kms smoke: blinder mac returned an empty value");
+  if (token !== (await custody.cellToken(KMS_SMOKE_PROBE, day, "NEUTRAL"))) {
+    throw new Error("kms smoke: blinder mac is not deterministic for identical inputs");
+  }
+  if (token === (await custody.cellToken(KMS_SMOKE_PROBE, day, "POSITIVE"))) {
+    throw new Error("kms smoke: blinder mac does not distinguish inputs (degenerate mac)");
+  }
+  // (b) versioned keyIds resolve and parse per purpose (OBS-87 grammar).
+  parseVersionedKeyId("blinder", await custody.blinderKeyId());
+  parseVersionedKeyId("signer", await custody.signerKeyId());
+  // (c) artifact signing round-trip: sign → verify must hold, and verify
+  // must REJECT a tampered payload (catches a verify that always returns
+  // true and a signer that emits garbage).
+  const payload = JSON.stringify({ schema: "mydaywas.kms-smoke.v1", day });
+  const signature = await custody.signReconciliation(payload);
+  if (signature === "") throw new Error("kms smoke: signer returned an empty signature");
+  if (!(await custody.verifyReconciliation(payload, signature))) {
+    throw new Error("kms smoke: verify(sign(payload)) = false — signer/verifier round-trip through the ops adapter failed");
+  }
+  if (await custody.verifyReconciliation(payload + " ", signature)) {
+    throw new Error("kms smoke: verify accepted a tampered payload — verifier is not sound");
+  }
+}
+
 export class LocalDevCustody implements KeyCustody {
   readonly provider = "local-dev";
   private readonly blinder: Buffer;

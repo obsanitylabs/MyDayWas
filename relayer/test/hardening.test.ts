@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import type { IncomingMessage } from "node:http";
 import { LocalDevCustody } from "../src/keycustody.ts";
 import { Alerts, type Alert } from "../src/log.ts";
-import { clientIp, createSignalServer, PUBLISH_AUTH_HEADER, secretMatches, type RelayerConfig } from "../src/server.ts";
+import { clientIp, clientIpSourceError, createSignalServer, PUBLISH_AUTH_HEADER, secretMatches, type RelayerConfig } from "../src/server.ts";
 import { MS_PER_DAY } from "../src/types.ts";
 
 const SECRET = "operator-shared-secret-value";
@@ -179,8 +179,7 @@ describe("OBS-760 M1: trusted client IP", () => {
   });
 });
 
-describe("OBS-760 M2: Alerts is a bounded ring buffer", () => {
-  it("caps raised alerts at the capacity, keeping the most recent in order", () => {
+describe("OBS-760 M2: Alerts is a bounded ring buffer", () => {  it("caps raised alerts at the capacity, keeping the most recent in order", () => {
     const sink: Alert[] = [];
     const alerts = new Alerts((a) => sink.push(a), 3);
     for (let i = 0; i < 5; i++) alerts.raise("rate_limited", `detail-${i}`, 0);
@@ -196,5 +195,57 @@ describe("OBS-760 M2: Alerts is a bounded ring buffer", () => {
     alerts.raise("rate_limited", "a", 0);
     alerts.raise("reconciliation_mismatch", "b", 0);
     expect(alerts.list().map((a) => a.detail)).toEqual(["a", "b"]);
+  });
+});
+
+// ---- R1 (OBS-1648): production boot pin on the rate-shaping client-IP source
+
+describe("OBS-1648 R1: clientIpSourceError fails closed on an unpinned/attacker-settable client-IP source", () => {
+  it("staging is unconstrained", () => {
+    expect(clientIpSourceError(false, undefined)).toBeNull();
+    expect(clientIpSourceError(false, "")).toBeNull();
+    expect(clientIpSourceError(false, "fly-client-ip")).toBeNull();
+  });
+
+  it("the production profile refuses an UNSET pin (implicit-default drift)", () => {
+    expect(clientIpSourceError(true, undefined)).toMatch(/must pin RELAYER_CLIENT_IP_HEADER explicitly/);
+  });
+
+  it("the production profile refuses fly-client-ip in any casing (attacker-settable off-Fly)", () => {
+    expect(clientIpSourceError(true, "fly-client-ip")).toMatch(/fly-client-ip/);
+    expect(clientIpSourceError(true, "Fly-Client-IP")).toMatch(/fly-client-ip/);
+    expect(clientIpSourceError(true, " FLY-CLIENT-IP ")).toMatch(/fly-client-ip/);
+  });
+
+  it("the production profile accepts the empty pin and an explicit edge header", () => {
+    expect(clientIpSourceError(true, "")).toBeNull();
+    expect(clientIpSourceError(true, "x-real-client-ip")).toBeNull();
+  });
+});
+
+// ---- R7 (OBS-1648): ONE shared Alerts instance (server + custody monitor)
+
+describe("OBS-1648 R7: createSignalServer raises into the injected shared Alerts instance", () => {
+  it("returns and uses the SAME instance (single in-process evidence ring)", async () => {
+    const alerts = new Alerts(() => {});
+    const custody = new LocalDevCustody();
+    const { server, alerts: shared } = createSignalServer(custody, { alerts });
+    expect(shared).toBe(alerts);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/signals`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not json",
+      });
+      expect(res.status).toBe(400);
+      // The server-path alert landed in the SHARED ring the custody monitor
+      // is wired to — one ring, not one per component.
+      expect(alerts.list().map((a) => a.reason)).toContain("malformed_submission");
+    } finally {
+      server.close();
+      server.closeAllConnections?.();
+    }
   });
 });

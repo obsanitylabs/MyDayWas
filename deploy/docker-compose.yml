@@ -1,0 +1,150 @@
+# OBS-794 + OBS-1648: reference platform config for the chosen deployment
+# model — container/VM with a persistent local volume
+# (docs/PRODUCTION-DEPLOY-MODEL.md) on Vultr Cloud Compute (board direction
+# 2026-11-05, OBS-598: "we're not going to use Fly.io — instead we will use
+# vultr"). Re-based on main's relayer (frozen audit pair b4504c4 + 39c1e54;
+# OBS-1638 re-entry rule).
+#
+# PLACEHOLDERS ONLY — this file commits NO secrets and NO real instance
+# identity. Secret values (RELAYER_ALERT_WEBHOOK, RELAYER_EOA_SECRET_KEY,
+# RELAYER_PUBLISH_SECRET, and — in the R3 static-key fallback — the narrowly
+# scoped AWS key pair) reach the container ONLY via the root-owned
+# EnvironmentFile (mode 0600) written at provision time from the Paperclip
+# secret store — NEVER via this file (this file is public), never on the
+# compose command line. Provisioning/deployment stays GATED on the OBS-237
+# external written sign-off + the CISO control set (docs/PRODUCTION-
+# DEPLOYMENT.md §6; OBS-1640 security-verdict conditions) and on the CFO
+# Vultr re-quote. The board envelope ($25.00/mo cap — approvals 063d6679 +
+# a04b7903) is a ceiling, not a purchase.
+#
+# Topology (unchanged from the decided model): ONE instance, ONE process,
+# ONE persistent volume — the single writer IS the deployment model (CISO
+# OBS-234 precondition on SQLite WAL semantics).
+#
+# Image is built on-instance from the pinned git revision
+# (relayer/Dockerfile runs typecheck + full vitest inside the build — a red
+# suite produces no image). RELAYER_BUILD_REVISION is set by the runbook
+# deploy step, not here.
+#
+# R8 (OBS-1648) container hardening: cap_drop ALL + no-new-privileges +
+# read-only rootfs (+ tmpfs for the only writable paths the runtime needs).
+# The KMS ops adapter (RELAYER_KMS_OPS_MODULE) is NOT baked into the image:
+# it is provisioned on the host at /opt/relayer/kms-ops (module + its
+# node_modules) and bind-mounted read-only — see deploy/README.md
+# §"KMS ops adapter provisioning" and relayer/Dockerfile.
+
+services:
+  relayer:
+    # Built by the runbook: docker compose --file deploy/docker-compose.yml
+    # build relayer (run from the instance checkout of the pinned revision).
+    build:
+      context: ../relayer
+    image: mydaywas-relayer:${RELAYER_IMAGE_TAG:-unversioned}
+    restart: unless-stopped
+    # Single long-lived instance keeps day-over-day custody/Sybil baselines
+    # warm (OBS-234); no scaling, no replicas (single-writer topology).
+    # Non-secret platform env (matches relayer/.env.production.example).
+    environment:
+      RELAYER_PORT: "8081"
+      RELAYER_REQUIRE_TLS: "1"
+      RELAYER_RATE_PER_MIN: "60"
+      # R1 (OBS-1648): PINNED client-IP source for per-IP rate shaping.
+      # Empty = the deterministic TRUSTED LAST hop of x-forwarded-for. On
+      # Vultr there is no provider client-IP header; the on-host Caddy edge
+      # (no trusted_proxies) overwrites x-forwarded-for with the direct
+      # socket peer, so the last hop is a value the client cannot spoof.
+      # The code default `fly-client-ip` is FORBIDDEN here: on Vultr nothing
+      # sets it, Caddy would pass an attacker-supplied one through, and
+      # per-IP flood protection would be bypassable. The production boot
+      # guard (relayer/src/server.ts) refuses to start with this var unset
+      # or set to fly-client-ip.
+      RELAYER_CLIENT_IP_HEADER: ""
+      RELAYER_DB_PATH: "/data/mydaywas-relayer.db"
+      RELAYER_SUBMITTER: "dry-run"   # real cutover is CISO-gated (OBS-166/OBS-237)
+      # OBS-628/OBS-549: browser CORS allow-list (exact origin of record;
+      # unset/empty = CLOSED). Non-secret. Never "*".
+      RELAYER_ALLOWED_ORIGINS: "https://app.mydaywas.com"
+      # R8 (OBS-1648): the KMS ops adapter path INSIDE the container — the
+      # host directory /opt/relayer/kms-ops (module + node_modules,
+      # provisioned per deploy/README.md) is bind-mounted read-only below.
+      RELAYER_KMS_OPS_MODULE: "/opt/relayer/kms-ops/kms-ops.mjs"
+      # RELAYER_CHAIN_ID / RELAYER_CHAIN_ADDRESS / RELAYER_EOA_ADDRESS /
+      # RELAYER_KMS_PROVIDER / RELAYER_KMS_*_ARN / RELAYER_KMS_*_VERSION are
+      # provision-time config: set them in the EnvironmentFile below (still
+      # non-secret, but provision-scoped). RELAYER_BUILD_REVISION is set by
+      # the runbook deploy step.
+    # Secrets (RELAYER_ALERT_WEBHOOK, RELAYER_EOA_SECRET_KEY, and the
+    # mandatory RELAYER_PUBLISH_SECRET — the durable production profile
+    # refuses to boot without it) come from the root-owned EnvironmentFile
+    # written from the Paperclip secret store (mode 0600, never in this
+    # file, never in the image, never on the compose command line).
+    # R3 (OBS-1648): the SAME file carries the static-key FALLBACK AWS key
+    # pair when Roles Anywhere is not used (rotation runbook:
+    # docs/PRODUCTION-CHECKLIST.md §2).
+    env_file:
+      - /etc/mydaywas-relayer/env
+    # R8 (OBS-1648): container hardening. The relayer runs as the non-root
+    # `relayer` user (relayer/Dockerfile), needs no Linux capabilities, and
+    # writes only to /data (the persistent volume) and /tmp (SQLite temp
+    # files) — everything else is read-only.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    # F3/OBS-234: SQLite WAL on a persistent LOCAL volume — the Vultr Block
+    # Storage volume attached + mounted at /data by deploy/cloud-init.yml.
+    volumes:
+      - /data:/data
+      # R8: deploy-time KMS ops adapter (module + node_modules), read-only.
+      - /opt/relayer/kms-ops:/opt/relayer/kms-ops:ro
+    networks:
+      - edge
+    expose:
+      - "8081"
+
+  # TLS edge (OBS-794 decision 3): Caddy on the same instance terminates TLS
+  # (Let's Encrypt, HTTP-01 for relayer.mydaywas.com) and reverse-proxies to
+  # the relayer, setting x-forwarded-proto and overwriting x-forwarded-for
+  # with the direct socket peer (see deploy/Caddyfile — that overwrite is
+  # what makes the R1 empty-pin rate-shaping key spoof-safe). Chosen over a
+  # Vultr Load Balancer: the LB (~$10/mo with managed LE) would breach the
+  # relayer-hosting quote line, and a single-writer instance gains nothing
+  # from an LB in front of it.
+  caddy:
+    # F6/OBS-1646 (folded into OBS-1648): pin the Caddy edge by digest —
+    # manifest-list digest of the `caddy:2` tag at the OBS-1648 fold
+    # (verified against Docker Hub at pin time). Re-pin explicitly when the
+    # patch SLA (deploy/README.md) calls for a Caddy update.
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    # R8: least capability — Caddy binds 80/443 and needs nothing else.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3 (falls back to TCP h2 if a network blocks UDP)
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - edge
+
+volumes:
+  caddy-data:
+  caddy-config:
+
+networks:
+  edge:
+    internal: false
