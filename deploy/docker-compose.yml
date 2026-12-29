@@ -37,7 +37,12 @@ services:
     user: "999:999"
     # Single long-lived instance keeps day-over-day custody/Sybil baselines
     # warm (OBS-234); no scaling, no replicas (single-writer topology).
-    # Non-secret platform env (matches relayer/.env.production.example).
+    # Non-secret platform env — the COMPLETE key set of the OBS-300 fail-closed
+    # env contract is visible here (OBS-1639 F5: one mechanism per value —
+    # non-secret config in compose `environment:` with placeholders filled at
+    # provision time; secrets ONLY via env_file below). Values are
+    # PLACEHOLDERS, never committed identities. Matches
+    # relayer/.env.production.example.
     environment:
       RELAYER_PORT: "8081"
       RELAYER_REQUIRE_TLS: "1"
@@ -49,11 +54,28 @@ services:
       # hop of x-forwarded-for — which Caddy overwrites with the direct-socket
       # peer — never on a client-supplied header. Paired with the Caddyfile
       # header_up strips (deploy/Caddyfile) and the hardening.test.ts spoofing
-      # regression.
+      # regression. (OBS-1639 F2's "pin x-forwarded-for explicitly" is
+      # superseded by the OBS-1640 F1 control: empty → the XFF last-hop parser,
+      # which is strictly safer than raw-header passthrough; the code default
+      # itself changes only via the audited-surface re-entry rule.)
       RELAYER_CLIENT_IP_HEADER: ""
+      # OBS-1639 F3: the browser CORS allow-list is carried into the Vultr env
+      # contract (a compose without it boots CORS-closed and blocks the diary).
+      # Origin reconciled with OBS-789 (app.mydaywas.com retired; the diary
+      # serves at /app/ on the apex) — confirm against the launch build at
+      # provisioning.
+      RELAYER_ALLOWED_ORIGINS: "https://mydaywas.com"
       RELAYER_SUBMITTER: "dry-run"   # real cutover is CISO-gated (OBS-166/OBS-237)
-      # RELAYER_CHAIN_ID / RELAYER_CHAIN_ADDRESS / RELAYER_EOA_ADDRESS /
-      # RELAYER_KMS_* are set at provision time (placeholders, not committed).
+      RELAYER_CHAIN_RPC: ""          # provision-time placeholder (Sepolia)
+      RELAYER_CHAIN_ID: "11155111"
+      RELAYER_CHAIN_ADDRESS: ""      # provision-time placeholder
+      RELAYER_EOA_ADDRESS: ""        # provision-time placeholder
+      RELAYER_KMS_PROVIDER: ""
+      RELAYER_KMS_BLINDER_KEY_ARN: ""
+      RELAYER_KMS_SIGNER_KEY_ARN: ""
+      RELAYER_KMS_BLINDER_VERSION: "1"
+      RELAYER_KMS_SIGNER_VERSION: "1"
+      RELAYER_BUILD_REVISION: "${RELAYER_BUILD_REVISION:-unversioned}"
     # Secrets (RELAYER_ALERT_WEBHOOK, RELAYER_EOA_SECRET_KEY) come from the
     # root-owned EnvironmentFile written from the Paperclip secret store
     # (mode 600, never in this file, never in the image, never on the

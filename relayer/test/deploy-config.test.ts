@@ -109,7 +109,10 @@ describe("OBS-794: Vultr reference configs exist with the decided shape", () => 
     expect(cloudInit).toMatch(/#cloud-config/);
     expect(cloudInit).toMatch(/\/data/);
     expect(cloudInit).toMatch(/mkfs\.ext4/);
-    expect(cloudInit).toMatch(/EnvironmentFile=\/etc\/mydaywas-relayer\/env/);
+    // The secrets directory of record exists host-side; the container env
+    // mechanism itself is compose env_file (asserted above) — cloud-init does
+    // not duplicate it (OBS-1639 F5).
+    expect(cloudInit).toMatch(/\/etc\/mydaywas-relayer/);
   });
 });
 
@@ -290,5 +293,58 @@ describe("OBS-1646 F5/F6/F7: backup scope, edge pinning, /data ownership", () =>
     expect(runbook).toMatch(/verifyReconciliation round-trip smoke|sign\/verify round trip/);
     expect(runbook).toMatch(/verifyReconciliation\(payload \+ "x", sig\)/);
     expect(runbook).toMatch(/A production publish may not run until this PASS/);
+  });
+});
+
+describe("OBS-1639 folds: integration-commit requirements carried into the Vultr set", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const cloudInit = read("deploy/cloud-init.yml");
+  const runbook = read("deploy/README.md");
+  const envExample = read("relayer/.env.production.example");
+
+  it("F1: RELAYER_PUBLISH_SECRET is in the mandatory secret list and the publish verify carries x-relayer-auth", () => {
+    expect(runbook).toMatch(/`RELAYER_PUBLISH_SECRET` \(mandatory in the\n\s+production profile — fail-closed boot without it/);
+    expect(runbook).toMatch(/x-relayer-auth/);
+    expect(runbook).toMatch(/RELAYER_PUBLISH_SECRET:\?\$?|RELAYER_PUBLISH_SECRET/);
+  });
+
+  it("F3: the CORS allow-list is carried into compose (no CORS-closed boot) and reconciled with OBS-789", () => {
+    expect(compose).toMatch(/RELAYER_ALLOWED_ORIGINS: "https:\/\/mydaywas\.com"/);
+    // The env template agrees with compose (single origin of record).
+    expect(envExample).toMatch(/^RELAYER_ALLOWED_ORIGINS=https:\/\/mydaywas\.com$/m);
+    expect(envExample).toMatch(/OBS-789 retired app\.mydaywas\.com/);
+  });
+
+  it("F5: compose declares the complete non-secret key set; env_file is the only secret mechanism", () => {
+    for (const key of [
+      "RELAYER_PORT",
+      "RELAYER_REQUIRE_TLS",
+      "RELAYER_RATE_PER_MIN",
+      "RELAYER_DB_PATH",
+      "RELAYER_CLIENT_IP_HEADER",
+      "RELAYER_ALLOWED_ORIGINS",
+      "RELAYER_SUBMITTER",
+      "RELAYER_CHAIN_RPC",
+      "RELAYER_CHAIN_ID",
+      "RELAYER_CHAIN_ADDRESS",
+      "RELAYER_EOA_ADDRESS",
+      "RELAYER_KMS_PROVIDER",
+      "RELAYER_KMS_BLINDER_KEY_ARN",
+      "RELAYER_KMS_SIGNER_KEY_ARN",
+      "RELAYER_KMS_BLINDER_VERSION",
+      "RELAYER_KMS_SIGNER_VERSION",
+      "RELAYER_BUILD_REVISION",
+    ]) {
+      expect(compose).toMatch(new RegExp(`${key}:`));
+    }
+    // Single env mechanism: compose env_file; NO systemd env drop-in.
+    expect(compose).toMatch(/env_file:\s*\n\s+- \/etc\/mydaywas-relayer\/env/);
+    expect(cloudInit).not.toMatch(/10-env\.conf/);
+    expect(cloudInit).not.toMatch(/mydaywas-relayer\.service\.d/);
+    expect(cloudInit).toMatch(/SINGLE/);
+  });
+
+  it("F2 supersession is recorded (empty header, not raw passthrough; code default frozen)", () => {
+    expect(compose).toMatch(/OBS-1639 F2's "pin x-forwarded-for explicitly" is\n\s+#\s*superseded by the OBS-1640 F1 control/);
   });
 });

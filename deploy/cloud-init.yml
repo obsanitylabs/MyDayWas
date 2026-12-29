@@ -58,11 +58,10 @@ write_files:
       time. compose reads it via env_file. Never commit values.
       OBS-1646 F5: this directory is OUTSIDE the backup scope — only the
       /data Block Storage volume is snapshotted (deploy/README.md → Backups).
-  - path: /etc/systemd/system/mydaywas-relayer.service.d/10-env.conf
-    permissions: "0644"
-    content: |
-      [Service]
-      EnvironmentFile=/etc/mydaywas-relayer/env
+  # OBS-1639 F5 (env-mechanism consistency): compose `env_file:` is the SINGLE
+  # env mechanism for the container — no systemd env drop-in duplicates it.
+  # (The retired systemd unit drop-in implied a service that is not part of
+  # this deployment model.)
   # OBS-1646 F3: SSH key-only hardening (drop-in; keeps the main
   # sshd_config editable by package updates).
   - path: /etc/ssh/sshd_config.d/60-relayer-hardening.conf

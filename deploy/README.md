@@ -37,21 +37,27 @@ contracts compile check), `docs/PRODUCTION-DEPLOY-MODEL.md` (decision record),
 Every value reaches the running relayer through one of exactly three paths:
 
 1. **Platform env (non-secret config):** `RELAYER_PORT`, `RELAYER_REQUIRE_TLS`,
-   `RELAYER_RATE_PER_MIN`, `RELAYER_DB_PATH`, `RELAYER_SUBMITTER`,
+   `RELAYER_RATE_PER_MIN`, `RELAYER_DB_PATH`, `RELAYER_CLIENT_IP_HEADER` (empty
+   on Vultr — OBS-1646 F1), `RELAYER_ALLOWED_ORIGINS`, `RELAYER_SUBMITTER`,
    `RELAYER_CHAIN_ID`, `RELAYER_CHAIN_ADDRESS`, `RELAYER_EOA_ADDRESS`,
    `RELAYER_KMS_PROVIDER`, `RELAYER_KMS_BLINDER_KEY_ARN`,
-   `RELAYER_KMS_SIGNER_KEY_ARN`, `RELAYER_KMS_*_VERSION`,
-   `RELAYER_BUILD_REVISION` — set in `deploy/docker-compose.yml`
-   (`environment:`) + the runbook deploy step (`RELAYER_BUILD_REVISION`
-   = git sha).
+   `RELAYER_KMS_SIGNER_KEY_ARN`, `RELAYER_KMS_*_VERSION` — every one of these
+   keys is declared in `deploy/docker-compose.yml` (`environment:`) with
+   provision-time placeholders (OBS-1639 F5: compose is the single mechanism
+   for non-secret config; placeholders are filled at provisioning and recorded
+   on the deploy record). `RELAYER_BUILD_REVISION` is set by the runbook deploy
+   step (git sha) via the compose `${RELAYER_BUILD_REVISION:-unversioned}`
+   default.
 2. **Instance secrets (secret values):** `RELAYER_ALERT_WEBHOOK`,
-   `RELAYER_EOA_SECRET_KEY` — written to the root-owned
+   `RELAYER_EOA_SECRET_KEY`, **`RELAYER_PUBLISH_SECRET` (mandatory in the
+   production profile — fail-closed boot without it, OBS-770 H1/OBS-300)**, and
+   the **KMS provider credential of the Vultr-only IAM principal
+   (`docs/PRODUCTION-IAM.md` §3a / OBS-1646 F2)** — written to the root-owned
    `EnvironmentFile=/etc/mydaywas-relayer/env` (mode 0600) at provision time
-   from the Paperclip secret store, read by compose via `env_file:` (and by
-   the systemd unit via the 10-env.conf drop-in). Never in the repo, never in
-   the image, never on the compose command line. Fail-closed boot contract
-   unchanged: the process refuses to start on an inconsistent env contract
-   (OBS-300 custody guard).
+   from the Paperclip secret store, read by compose via `env_file:`. Never in
+   the repo, never in the image, never on the compose command line. Fail-closed
+   boot contract unchanged: the process refuses to start on an inconsistent env
+   contract (OBS-300 custody guard).
 3. **Host image (deploy-time adapter):** `RELAYER_KMS_OPS_MODULE` — path to the
    KMS adapter module implementing `KmsKeyOperations {mac, sign, verify}`
    against the provider SDK (AWS KMS `GenerateMac`/`Sign`/`Verify` or
@@ -230,7 +236,13 @@ curl -fsS https://relayer.mydaywas.com/healthz | jq .
 # versioned (<provider>/<purpose>/v<n>#<fp>); submitter=dry-run… (until the
 # gated cutover); db.backend=sqlite, db.reachable=true; buildRevision=sha.
 # Plain local HTTP probe also returns 200 (healthz is TLS-exempt by design).
-curl -fsS -X POST https://relayer.mydaywas.com/v1/publish -H 'content-type: application/json' -d '{"dayId":<yesterday>}' | jq .
+# OBS-1639 F1: the frozen tip's production profile REQUIRES the operator auth
+# secret (fail-closed) — the publish verify must carry the x-relayer-auth
+# header or it 401s. Reference the env var; never inline the value.
+curl -fsS -X POST https://relayer.mydaywas.com/v1/publish \
+  -H 'content-type: application/json' \
+  -H "x-relayer-auth: ${RELAYER_PUBLISH_SECRET:?set from /etc/mydaywas-relayer/env}" \
+  -d '{"dayId":<yesterday>}' | jq .
 # expect: signed reconciliation artifact; dry-run submitter name; and NO
 # reconciliation_mismatch alert on the ops sink.
 ```
