@@ -85,6 +85,19 @@ Custody handover items are marked **[CISO]**.
   (0600) → `docker compose up -d` → deactivate the old key → record on the
   deploy record (OBS-264 evidence). Roles Anywhere certificate renewal/
   revocation follows the same evidence path.
+- **Backups & snapshot scope (F5/OBS-1646, folded into OBS-1648)** — backups
+  are **Block Storage volume snapshots only** (the `/data` SQLite volume),
+  encrypted Vultr snapshots. The host EnvironmentFile
+  `/etc/mydaywas-relayer/env` (0600: publish secret, alert webhook,
+  static-key fallback) and `/opt/relayer/kms-ops` are host-resident and
+  **must be excluded from any host-image snapshot**; volume snapshots carry
+  blinded tokens + counts only. **Accepted residual risk (recorded):** hot
+  EOA signing key reachable on a single VPS — mitigated by KMS-side custody
+  (§1) and the §6a host-compromise runbook.
+- **Provisioning verify (F7/OBS-1646, folded):** `/data` and
+  `/opt/relayer/kms-ops` are owned by the container service user's uid/gid
+  (cloud-init pins 999:999 per the `relayer` user in `relayer/Dockerfile`);
+  confirm `ls -ln /data` matches the running container's uid before traffic.
 - SQLite durable store (`RELAYER_DB_PATH`): local volume only (WAL is
   local-disk; multi-instance shares a host/local volume or single-writer
   topology — CISO precondition from OBS-234). No network filesystems.

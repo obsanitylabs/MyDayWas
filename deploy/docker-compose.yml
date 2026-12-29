@@ -114,7 +114,11 @@ services:
   # relayer-hosting quote line, and a single-writer instance gains nothing
   # from an LB in front of it.
   caddy:
-    image: caddy:2
+    # F6/OBS-1646 (folded into OBS-1648): pin the Caddy edge by digest —
+    # manifest-list digest of the `caddy:2` tag at the OBS-1648 fold
+    # (verified against Docker Hub at pin time). Re-pin explicitly when the
+    # patch SLA (deploy/README.md) calls for a Caddy update.
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
     # R8: least capability — Caddy binds 80/443 and needs nothing else.
     cap_drop:

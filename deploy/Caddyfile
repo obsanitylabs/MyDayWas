@@ -38,7 +38,16 @@
 
 relayer.mydaywas.com {
 	reverse_proxy relayer:8081 {
+		# F1/OBS-1646 (folded into OBS-1648): strip client-supplied
+		# edge-identity headers before proxying — belt and braces on top of
+		# the compose pin + the production boot guard (the relayer refuses
+		# `fly-client-ip` in production, and with no trusted_proxies Caddy
+		# already overwrites x-forwarded-for with the direct socket peer).
+		header_up -Fly-Client-IP
+		header_up -X-Real-Client-IP
 		# R1: force the dedicated client-IP header to the socket peer.
 		header_up X-Real-Client-IP {remote_host}
 	}
+	# F6/OBS-1646 (folded): HSTS on the TLS-only API edge.
+	header Strict-Transport-Security "max-age=31536000"
 }
